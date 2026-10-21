@@ -20,6 +20,8 @@ typedef struct {
 void cam_params_default(cam_params_t *p);
 void cam_set_params(cam_t *c, const cam_params_t *p);
 void cam_get_auto_gains(cam_t *c, int *r, int *g, int *b);   /* current auto WB gains in percent */
+void cam_set_ae(cam_t *c, int on);                            /* software auto-exposure on the sensor controls (default on) */
+int  cam_get_ae(cam_t *c, int *exp, int *gain);               /* 1 if AE is running; current sensor exposure / gain */
 
 /* Open camera `dev` (e.g. "/dev/video0") and start capture, producing frames
  * scaled to ow x oh in XRGB8888. Returns a handle or NULL. Non-fatal if the

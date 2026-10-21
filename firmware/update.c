@@ -147,6 +147,11 @@ static void *client_thread(void *a)
     if (strcmp(key, g_cfg.update_key)) { reply(fd, "ERR bad key"); blog("update: refused (bad key)"); sleep(2); goto done; }
     kv(line, "cmd", cmd, sizeof cmd);
     if (!strcmp(cmd, "ping")) { reply(fd, "PONG name=%s ver=%s size=%ld", g_cfg.hostname, BIMO_VERSION, file_size(RUNNING)); goto done; }
+    if (!strcmp(cmd, "log")) {                 /* the display's internal log ring, newest last */
+        kv(line, "n", v, sizeof v); int n = atoi(v); if (n <= 0) n = 40; if (n > blog_count()) n = blog_count();
+        for (int i = n - 1; i >= 0; i--) { const char *l = blog_line(i); if (l) reply(fd, "%s", l); }
+        reply(fd, "DONE %d lines", n); goto done;
+    }
     if (!strcmp(cmd, "restart")) {
         reply(fd, "DONE restarting"); blog("update: restart requested");
         detach_sh("sleep 1; killall bimo; sleep 1; " RUNNING " </dev/null >/tmp/bimo.log 2>&1 &");

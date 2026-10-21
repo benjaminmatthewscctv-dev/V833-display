@@ -336,10 +336,14 @@ if __name__ == "__main__":
         {"id": "mic", "label": "Mic gain", "kind": "slider", "min": 0, "max": 100, "v": 60, "group": "Audio"},
     ])
     hub.start()
+    if args.view:                      # just switch the view and leave (the smoke test below would keep sending test events)
+        for _ in range(100):
+            if hub.connected: break
+            time.sleep(0.1)
+        if not hub.connected: sys.exit("could not reach the display")
+        hub.view(args.view); time.sleep(0.8); hub.stop(); print("display switched to", args.view); sys.exit(0)
     i = 0
     while True:
-        if hub.connected and args.view and i == 1:
-            hub.view(args.view)
         hub.telemetry_batch([
             {"k": "cpu", "label": "CPU", "v": 20 + (i * 7) % 60, "u": "%", "min": 0, "max": 100},
             {"k": "temp", "label": "Temp", "v": 45 + (i % 9), "u": "C", "min": 20, "max": 90},

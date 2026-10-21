@@ -35,6 +35,12 @@ struct cam {
     volatile int dump_req;      /* 1 = write next raw frame to /tmp/<name>.raw */
     cam_params_t prm; volatile int prm_gen, lut_gen;
     uint8_t ylut[256];          /* contrast/brightness LUT on Y */
+    /* software AE: the stock ISP daemon is not running, so the sensor sits at its default
+     * exposure/gain and saturates in daylight (white-washed, green cast). We steer the
+     * sensor's own V4L2 exposure + gain controls from the measured luma instead. */
+    int ae_exp_id, ae_gain_id;  /* 0 = control not available (rear AV-in has none) */
+    int exp_min, exp_max, exp_cur, gain_min, gain_max, gain_cur;
+    int ae_frames; volatile int ae_on;
     int sat256;                 /* saturation 8.8 */
 };
 
@@ -131,6 +137,25 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
     c->motion = m>100?100:m;
 }
 
+/* one AE step (~4 Hz): aim for a mid-grey scene, exposure first, gain only when exposure is pinned.
+ * Steps are multiplicative (x0.75 / x1.3) so bright daylight converges within ~2 s. */
+#define AE_TARGET 105
+static void cam_ae_step(struct cam *c, int fd)
+{
+    int l = c->luma, hi = AE_TARGET + 25, lo = AE_TARGET - 25;
+    if (l <= hi && l >= lo) return;
+    int ne = c->exp_cur, ng = c->gain_cur;
+    if (l > hi) {
+        if (ne > c->exp_min) { ne = ne * (l > 220 ? 50 : 75) / 100; if (ne < c->exp_min) ne = c->exp_min; }
+        else if (c->ae_gain_id && ng > c->gain_min) { ng = ng * 75 / 100; if (ng < c->gain_min) ng = c->gain_min; }
+    } else {
+        if (ne < c->exp_max) { ne = ne * 130 / 100 + 1; if (ne > c->exp_max) ne = c->exp_max; }
+        else if (c->ae_gain_id && ng < c->gain_max) { ng = ng * 130 / 100 + 1; if (ng > c->gain_max) ng = c->gain_max; }
+    }
+    if (ne != c->exp_cur) { struct v4l2_control cv; cv.id = c->ae_exp_id; cv.value = ne; if (xioctl(fd, VIDIOC_S_CTRL, &cv) == 0) c->exp_cur = ne; }
+    if (ng != c->gain_cur) { struct v4l2_control cv; cv.id = c->ae_gain_id; cv.value = ng; if (xioctl(fd, VIDIOC_S_CTRL, &cv) == 0) c->gain_cur = ng; }
+}
+
 static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
 {
     int inp=0; (void)xioctl(fd,VIDIOC_S_INPUT,&inp);
@@ -167,6 +192,30 @@ static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
             q.id |= V4L2_CTRL_FLAG_NEXT_CTRL; nctl++;
         }
         if (!nctl) blog("cam %s: no V4L2 controls", c->dev);
+    }
+    /* AE controls */
+    c->ae_exp_id = c->ae_gain_id = 0;
+    { const int exp_ids[] = { V4L2_CID_EXPOSURE, V4L2_CID_EXPOSURE_ABSOLUTE };
+      const int gain_ids[] = { V4L2_CID_GAIN, V4L2_CID_ANALOGUE_GAIN };
+      for (int i = 0; i < 2 && !c->ae_exp_id; i++) {
+          struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = exp_ids[i];
+          if (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 && !(q.flags & V4L2_CTRL_FLAG_DISABLED) && q.maximum > q.minimum) {
+              c->ae_exp_id = q.id; c->exp_min = q.minimum; c->exp_max = q.maximum;
+              struct v4l2_control cv; cv.id = q.id; c->exp_cur = xioctl(fd, VIDIOC_G_CTRL, &cv) == 0 ? cv.value : q.default_value;
+          }
+      }
+      for (int i = 0; i < 2 && !c->ae_gain_id; i++) {
+          struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = gain_ids[i];
+          if (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 && !(q.flags & V4L2_CTRL_FLAG_DISABLED) && q.maximum > q.minimum) {
+              c->ae_gain_id = q.id; c->gain_min = q.minimum; c->gain_max = q.maximum;
+              struct v4l2_control cv; cv.id = q.id; c->gain_cur = xioctl(fd, VIDIOC_G_CTRL, &cv) == 0 ? cv.value : q.default_value;
+          }
+      }
+      struct v4l2_queryctrl qa; memset(&qa, 0, sizeof qa); qa.id = V4L2_CID_EXPOSURE_AUTO;
+      if (xioctl(fd, VIDIOC_QUERYCTRL, &qa) == 0) { struct v4l2_control cv; cv.id = V4L2_CID_EXPOSURE_AUTO; cv.value = V4L2_EXPOSURE_MANUAL; xioctl(fd, VIDIOC_S_CTRL, &cv); }
+      c->ae_frames = 0;
+      blog("cam %s: AE %s exp 0x%x [%d..%d] cur %d, gain 0x%x [%d..%d] cur %d", c->dev, c->ae_exp_id ? "on" : "unavailable",
+           c->ae_exp_id, c->exp_min, c->exp_max, c->exp_cur, c->ae_gain_id, c->gain_min, c->gain_max, c->gain_cur);
     }
     *pw=w; *ph=h; *ppadH=padH;
     return 0;
@@ -232,6 +281,7 @@ static void *cam_thread(void *arg)
                 c->last_ms = t; c->live = 1;
                 /* luma Schmitt trigger: need >18 to arm, <10 to drop (anti-flicker) */
                 if (c->luma > 18) c->luma_ok = 1; else if (c->luma < 10) c->luma_ok = 0;
+                if (c->ae_exp_id && c->ae_on && (++c->ae_frames % 3) == 0) cam_ae_step(c, fd);
             }
             xioctl(fd,VIDIOC_QBUF,&buf);   /* always requeue to keep stream flowing */
         }
@@ -247,7 +297,7 @@ cam_t *cam_open(const char *dev, int ow, int oh)
     struct cam *c = calloc(1,sizeof *c);
     if(!c) return NULL;
     strncpy(c->dev,dev,sizeof(c->dev)-1);
-    c->ow=ow; c->oh=oh; c->cur=-1; c->run=1; c->gr=256; c->gg=256; c->gb=256; c->sig_ok=1; c->enabled=1; cam_params_default(&c->prm); c->prm_gen=1; c->lut_gen=0;
+    c->ow=ow; c->oh=oh; c->cur=-1; c->run=1; c->gr=256; c->gg=256; c->gb=256; c->sig_ok=1; c->enabled=1; c->ae_on=1; cam_params_default(&c->prm); c->prm_gen=1; c->lut_gen=0;
     for(int i=0;i<3;i++){ c->rgb[i]=calloc((size_t)ow*oh,4); if(!c->rgb[i]){ cam_close(c); return NULL; } }
     c->prevY = calloc(GRID_W*GRID_H,1);
     if(pthread_create(&c->th,NULL,cam_thread,c)!=0){ cam_close(c); return NULL; }
@@ -283,6 +333,8 @@ int cam_luma_ok(cam_t *c){ return c ? c->luma_ok : 0; }
 void cam_set_enabled(cam_t *c, int on){ if(c) c->enabled = on; }
 int  cam_enabled(cam_t *c){ return c ? c->enabled : 0; }
 void cam_request_dump(cam_t *c){ if(c) c->dump_req = 1; }
+void cam_set_ae(cam_t *c, int on){ if(c) c->ae_on = on; }
+int  cam_get_ae(cam_t *c, int *exp, int *gain){ if(!c) return 0; if(exp) *exp = c->exp_cur; if(gain) *gain = c->gain_cur; return c->ae_exp_id ? c->ae_on : 0; }
 void cam_params_default(cam_params_t *p)
 {
     memset(p, 0, sizeof *p); p->wb_auto = 1; p->gain_r = p->gain_g = p->gain_b = 100; p->bright = 0; p->contrast = 100; p->sat = 100;
