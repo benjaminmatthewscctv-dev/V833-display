@@ -613,7 +613,7 @@ void ui_set_cam_pause_for_view(void)
 {
     int front_on = (cur_view == V_DECK || cur_view == V_CAMS);
     cam_set_enabled(g_front, front_on);
-    cam_set_enabled(g_rear, 1);   /* rear stays live: takeover + safety */
+    cam_set_enabled(g_rear, g_cfg.rear_takeover || front_on);   /* rear: live where it is seen, or when auto-takeover must watch for a signal */
     mirror_set_enabled(cur_view == V_MIRROR || cur_view == V_GPS);   /* the GPS view decodes the deck's map stream */
 }
 void ui_fullscreen(int on)
