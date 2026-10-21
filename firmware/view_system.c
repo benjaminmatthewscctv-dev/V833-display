@@ -1,6 +1,7 @@
 /* view_system.c - SYSTEM: network (wifi AP/STA, USB tether), display &
  * behaviour settings, about + internal log. */
 #include "ui_internal.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -85,6 +86,17 @@ static void aout_cb(lv_event_t *e)
     for (int k = 0; k < 3; k++) { if (k == i) lv_obj_add_state(aout_btn[k], LV_STATE_CHECKED); else lv_obj_clear_state(aout_btn[k], LV_STATE_CHECKED); }
     audio_pattern("ok");
     ui_toast("AUDIO OUTPUT", i == 0 ? "auto: the car line-out while the cyberdeck is on the hub, else the speaker" : i == 1 ? "speaker only" : "3.5 mm line-out only (the car)", C_INFO);
+}
+static uint32_t fmt_armed_ms = 0; static volatile int fmt_busy = 0; static char fmt_result[80] = "";
+static void *fmt_thread(void *a) { (void)a; char m[80]; int r = sd_format(m, sizeof m); snprintf(fmt_result, sizeof fmt_result, "%s%s", r == 0 ? "" : "! ", m); fmt_busy = 0; return NULL; }
+static void fmt_cb(lv_event_t *e)
+{
+    (void)e;
+    if (fmt_busy) return;
+    if (tick_ms() - fmt_armed_ms > 6000) { fmt_armed_ms = tick_ms(); ui_toast("FORMAT SD CARD", "erases everything on the card - tap again within 6 s to go ahead", C_WARN); return; }
+    fmt_armed_ms = 0; fmt_busy = 1; ui_toast("FORMAT SD CARD", "formatting...", C_INFO);
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64 * 1024); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_create(&th, &at, fmt_thread, NULL);
 }
 static void restart_cb(lv_event_t *e) { (void)e; blog("ui: restart requested"); cfg_save(); exit(3); }
 /* bring wifi down first: a plain 'reboot' hung the board once while bcmdhd/hostapd
@@ -325,6 +337,7 @@ void view_system_build(lv_obj_t *c)
     ui_kv(a1, "CPU", &kv_cpu);
     ui_kv(a1, "TOUCH  (tap anywhere)", &kv_touch);
     ui_kv(a1, "SD CARD", &kv_sd);
+    lv_obj_add_event_cb(ui_button(a1, "FORMAT SD CARD (ERASES IT)", 300, 36, C_ALERT), fmt_cb, LV_EVENT_CLICKED, NULL);
     ui_label(a1, "Allwinner V833 · Cortex-A7 · 256 MB · AP6334 wifi\n1600x720 MIPI · GT911 touch · gc2083 + tp9950 cameras\nLVGL 9.2 · static glibc · G2D rotate", F_XS, C_MUTED);
     lv_obj_t *cw = lv_obj_create(a1); lv_obj_set_size(cw, 400, 120);
     lv_obj_set_style_bg_opa(cw, LV_OPA_TRANSP, 0); lv_obj_set_style_border_width(cw, 0, 0); lv_obj_set_style_pad_all(cw, 0, 0);
@@ -368,6 +381,7 @@ void view_system_slow(void)
     lv_label_set_text_fmt(kv_mem, "%d / %d MB", g_sys.mem_used_mb, g_sys.mem_total_mb);
     lv_label_set_text_fmt(kv_cpu, "%d%%  ·  %d\xC2\xB0" "C", g_sys.cpu_pct, g_sys.temp_c);
     lv_chart_set_next_value(chart, ser_cpu, g_sys.cpu_pct);
+    if (fmt_result[0]) { ui_toast("SD CARD", fmt_result + (fmt_result[0] == '!' ? 2 : 0), fmt_result[0] == '!' ? C_ALERT : C_OK); fmt_result[0] = 0; }
     { sd_status_t sd; sd_status(&sd);
       if (sd.mounted) lv_label_set_text_fmt(kv_sd, "%s  %u MB free / %u MB  ·  %u snapshots", sd.fstype, sd.free_mb, sd.total_mb, sd.snapshots);
       else lv_label_set_text(kv_sd, sd.present ? sd.last_error : "none"); }

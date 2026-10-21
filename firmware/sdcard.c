@@ -12,6 +12,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <dirent.h>
 
@@ -48,8 +49,12 @@ static int try_mount(void)
             }
         }
     }
+    if (errno == EBUSY) {                           /* the stock init already mounted it at /mnt/sd: use that mount */
+        struct statfs f;
+        if (statfs(SD_MNT, &f) == 0 && f.f_blocks) { strncpy(st.fstype, "vfat", 7); blog("sd: using the existing mount at %s", SD_MNT); return 0; }
+    }
     snprintf(st.last_error, sizeof st.last_error, "mount failed (%d)", errno);
-    blog("sd: %s", st.last_error);
+    static int said = 0; if (said++ % 60 == 0) blog("sd: %s", st.last_error);
     return -1;
 }
 
@@ -87,6 +92,29 @@ void sd_init(void)
     st.present = dev_present();
     if (!st.present) { blog("sd: no card"); return; }
     if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); sd_backup_config(); }
+}
+
+/* Erase the card and give it one FAT32 volume over the whole device (the stock dashcam's "superfloppy" layout), then mount
+ * it and recreate /mnt/sd/bimo. Several seconds; call from a worker thread. Returns 0 and a message. */
+#include <linux/fs.h>
+int sd_format(char *msg, int n)
+{
+    pthread_mutex_lock(&mx);
+    if (!dev_present()) { pthread_mutex_unlock(&mx); snprintf(msg, n, "no card"); return -1; }
+    if (logf) { fclose(logf); logf = NULL; }
+    umount2(SD_MNT, MNT_DETACH); umount2(SD_MNT, 0);
+    st.mounted = 0; st.total_mb = st.free_mb = 0;
+    blog("sd: formatting /dev/mmcblk0 (FAT32, label BIMO)");
+    int rc = system("/usr/bin/newfs_msdos -F 32 -L BIMO /dev/mmcblk0 >/tmp/newfs.log 2>&1");
+    if (rc != 0) rc = system("/usr/bin/newfs_msdos -F 32 /dev/mmcblk0 >/tmp/newfs.log 2>&1");
+    if (rc != 0) rc = system("/usr/bin/newfs_msdos /dev/mmcblk0 >/tmp/newfs.log 2>&1");
+    int fd = open("/dev/mmcblk0", O_RDONLY); if (fd >= 0) { ioctl(fd, BLKRRPART); close(fd); }   /* the kernel forgets the old partitions */
+    sync(); usleep(500000);
+    if (rc != 0) { snprintf(msg, n, "newfs_msdos failed (%d)", rc); blog("sd: %s", msg); pthread_mutex_unlock(&mx); return -1; }
+    if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); sd_backup_config(); snprintf(msg, n, "card formatted: %u MB free", st.free_mb); blog("sd: %s", msg); }
+    else snprintf(msg, n, "formatted, but the new volume did not mount: re-insert the card");
+    pthread_mutex_unlock(&mx);
+    return st.mounted ? 0 : -1;
 }
 
 void sd_poll(void)

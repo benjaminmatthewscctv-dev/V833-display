@@ -27,5 +27,6 @@ void sd_log_line(const char *line); /* appended to the boot's log file when moun
  * path written into `out` (or NULL if no card). */
 const char *sd_snapshot(const uint32_t *xrgb, int w, int h, const char *tag, char *out, int n);
 void sd_backup_config(void);        /* copies /etc/bimo.conf + gt911 config */
+int  sd_format(char *msg, int n);  /* ERASES the card: one FAT32 volume over the whole device, remounted; seconds, worker thread */
 
 #endif
