@@ -12,6 +12,9 @@ void audio_pattern(const char *name);         /* "radar_k", "radar_ka", "laser",
 int  audio_busy(void);
 void audio_stream_start(void);               /* TCP PORT_AUDIO: raw S16LE mono 16 kHz in -> speaker (audio.c) */
 int  audio_stream_active(void);
+int  audio_jack(void);                        /* 3.5 mm jack: 1 plugged, 0 out, -1 unknown (no detection on this board) */
+void audio_jack_info(char *out, int n);
+int  audio_codec_controls(char *out, int n);  /* "name=value|..." of the codec's mixer controls (diagnostics) */
 int  audio_mic_open(int rate, int *ch_out);   /* the codec microphone (hw:0,0) at rate; mono, or stereo when the codec insists (*ch_out) */
 int  audio_mic_read(int fd, int16_t *buf, int frames);   /* frames read (interleaved by *ch_out), 0 at end, -1 error */
 void audio_mic_close(int fd);

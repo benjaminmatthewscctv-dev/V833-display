@@ -15,6 +15,7 @@
 #include "bimo.h"
 #include "update.h"
 #include "camera.h"
+#include "audio.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,6 +153,11 @@ static void *client_thread(void *a)
         kv(line, "n", v, sizeof v); int n = atoi(v); if (n <= 0) n = 40; if (n > blog_count()) n = blog_count();
         for (int i = n - 1; i >= 0; i--) { const char *l = blog_line(i); if (l) reply(fd, "%s", l); }
         reply(fd, "DONE %d lines", n); goto done;
+    }
+    if (!strcmp(cmd, "audio")) {               /* audio routing diagnostics: jack detection, route, the codec's controls */
+        char b[300]; audio_jack_info(b, sizeof b); reply(fd, "AUDIO %s stream=%d", b, audio_stream_active());
+        char *ctl = malloc(6000); if (ctl && audio_codec_controls(ctl, 6000) > 0) { char *q = ctl, *e; while ((e = strchr(q, '|'))) { *e = 0; reply(fd, "CTL %s", q); q = e + 1; } } free(ctl);
+        reply(fd, "DONE audio"); goto done;
     }
     if (!strcmp(cmd, "cam")) {                 /* camera status: is the software AE steering the sensor? */
         extern cam_t *g_front, *g_rear;

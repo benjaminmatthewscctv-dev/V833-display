@@ -154,6 +154,89 @@ int audio_mic_read(int fd, int16_t *buf, int frames)
 }
 void audio_mic_close(int fd) { if (fd >= 0) { ioctl(fd, SNDRV_PCM_IOCTL_DROP); close(fd); } }
 
+/* ---------------- the 3.5 mm jack ----------------
+ * The car's AUX lead plugs into the display. The codec reports the plug as an input switch (SW_HEADPHONE_INSERT /
+ * SW_LINEOUT_INSERT / SW_JACK_PHYSICAL_INSERT on an event device) on most sunxi boards, or as an Android-style
+ * /sys/class/switch/h2w/state. Polled every 500 ms; audio_jack() is what the outputs follow in auto mode. */
+#include <linux/input.h>
+#ifndef SW_HEADSET_INSERT
+#define SW_HEADSET_INSERT 0x02
+#endif
+#ifndef SW_LINEOUT_INSERT
+#define SW_LINEOUT_INSERT 0x06
+#endif
+#ifndef SW_JACK_PHYSICAL_INSERT
+#define SW_JACK_PHYSICAL_INSERT 0x07
+#endif
+#include <dirent.h>
+#include <poll.h>
+static int jack_fd = -1, jack_bit = -1, jack_state = 0, jack_known = 0;
+static char jack_dev[64] = "", jack_name[64] = "";
+static const char *jack_sys = NULL;
+static void jack_probe(void)
+{
+    unsigned long ev[(EV_MAX + 1) / (8 * sizeof(unsigned long)) + 1], sw[(SW_MAX + 1) / (8 * sizeof(unsigned long)) + 1];
+    for (int i = 0; i < 16 && jack_fd < 0; i++) {
+        char dev[32]; snprintf(dev, sizeof dev, "/dev/input/event%d", i);
+        int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC); if (fd < 0) continue;
+        memset(ev, 0, sizeof ev);
+        if (ioctl(fd, EVIOCGBIT(0, sizeof ev), ev) >= 0 && (ev[EV_SW / (8 * sizeof(unsigned long))] >> (EV_SW % (8 * sizeof(unsigned long)))) & 1) {
+            memset(sw, 0, sizeof sw); ioctl(fd, EVIOCGBIT(EV_SW, sizeof sw), sw);
+            const int want[] = { SW_LINEOUT_INSERT, SW_HEADPHONE_INSERT, SW_JACK_PHYSICAL_INSERT, SW_HEADSET_INSERT };
+            for (int k = 0; k < 4 && jack_bit < 0; k++) if ((sw[want[k] / (8 * sizeof(unsigned long))] >> (want[k] % (8 * sizeof(unsigned long)))) & 1) jack_bit = want[k];
+            if (jack_bit >= 0) { jack_fd = fd; strncpy(jack_dev, dev, 63); ioctl(fd, EVIOCGNAME(sizeof jack_name - 1), jack_name); break; }
+        }
+        close(fd);
+    }
+    if (jack_fd < 0) {
+        static const char *cands[] = { "/sys/class/switch/h2w/state", "/sys/class/switch/headset/state", "/sys/class/switch/lineout/state", NULL };
+        for (int i = 0; cands[i]; i++) { if (access(cands[i], R_OK) == 0) { jack_sys = cands[i]; break; } }
+    }
+    blog("audio: jack detect %s%s%s", jack_fd >= 0 ? jack_dev : jack_sys ? jack_sys : "none found", jack_fd >= 0 ? " " : "", jack_fd >= 0 ? jack_name : "");
+}
+static void jack_poll(void)
+{
+    int st = 0, known = 0;
+    if (jack_fd >= 0) {
+        unsigned long sw[(SW_MAX + 1) / (8 * sizeof(unsigned long)) + 1]; memset(sw, 0, sizeof sw);
+        if (ioctl(jack_fd, EVIOCGSW(sizeof sw), sw) >= 0) { st = (sw[jack_bit / (8 * sizeof(unsigned long))] >> (jack_bit % (8 * sizeof(unsigned long)))) & 1; known = 1; }
+        struct input_event e; while (read(jack_fd, &e, sizeof e) == (int)sizeof e) {}   /* drain */
+    } else if (jack_sys) {
+        FILE *f = fopen(jack_sys, "r"); if (f) { int v = 0; if (fscanf(f, "%d", &v) == 1) { st = v != 0; known = 1; } fclose(f); }
+    }
+    if (known && (!jack_known || st != jack_state)) blog("audio: 3.5 mm jack %s", st ? "plugged -> line-out only" : "out -> speaker");
+    jack_state = st; jack_known = known;
+}
+static void *jack_thread(void *a) { (void)a; jack_probe(); for (;;) { jack_poll(); usleep(500000); } return NULL; }
+int audio_jack(void) { return jack_known ? jack_state : -1; }
+void audio_jack_info(char *out, int n)
+{
+    snprintf(out, n, "jack=%s%s%s state=%d route=%s cfg=%d", jack_fd >= 0 ? jack_dev : jack_sys ? jack_sys : "none", jack_fd >= 0 ? ":" : "", jack_fd >= 0 ? jack_name : "",
+             audio_jack(), g_cfg.audio_out == 1 ? "speaker" : g_cfg.audio_out == 2 ? "lineout" : jack_state ? "auto:lineout" : "auto:speaker", g_cfg.audio_out);
+}
+/* every mixer control of the codec (card 0) with its first value: diagnostics for the routing work */
+int audio_codec_controls(char *out, int n)
+{
+    int fd = open("/dev/snd/controlC0", O_RDONLY); if (fd < 0) return -1;
+    struct snd_ctl_elem_list l; memset(&l, 0, sizeof l);
+    if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &l) < 0) { close(fd); return -1; }
+    int cnt = l.count; if (cnt > 96) cnt = 96;
+    struct snd_ctl_elem_id *ids = calloc(cnt, sizeof *ids); l.pids = ids; l.space = cnt;
+    int o = 0;
+    if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &l) >= 0) {
+        for (unsigned i = 0; i < l.used && o < n - 80; i++) {
+            struct snd_ctl_elem_value v; memset(&v, 0, sizeof v); v.id = ids[i];
+            struct snd_ctl_elem_info in; memset(&in, 0, sizeof in); in.id = ids[i]; ioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &in);
+            long val = -1; if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &v) >= 0) val = in.type == SNDRV_CTL_ELEM_TYPE_ENUMERATED ? v.value.enumerated.item[0] : v.value.integer.value[0];
+            o += snprintf(out + o, n - o, "%s=%ld|", (char *)ids[i].name, val);
+        }
+    }
+    free(ids); close(fd);
+    return o;
+}
+
+static void spk_amp(int on) { int l = open("/sys/class/leds/spk_en/brightness", O_WRONLY); if (l >= 0) { write(l, on ? "1" : "0", 1); close(l); } }
+
 /* ---------------- outputs ----------------
  * speaker  = I2S card 1 (hw:1,0) through the external amp, 16 kHz only
  * line-out = the codec, card 0 (hw:0,0): the AUX/line output on the car harness.
@@ -165,15 +248,21 @@ static int sinks_open(sink_t *sk)
 {
     int n = 0;
     for (int i = 0; i < NSINK; i++) sk[i].fd = -1;
-    if (g_cfg.audio_out != 2) {
+    /* auto (0): the car's AUX lead in the 3.5 mm jack -> line-out only; otherwise the speaker. Two outputs at once
+     * run on two clocks and drift into underruns (crackle), so it is always one or the other. */
+    int want_line = g_cfg.audio_out == 2 || (g_cfg.audio_out == 0 && jack_state);
+    int want_spk = !want_line;
+    if (want_spk) {
         int fd = pcm_open_dev("/dev/snd/pcmC1D0p", RATE, 1);
         if (fd >= 0) { sk[n].fd = fd; sk[n].mult = 1; sk[n].name = "speaker"; n++; }
+        else want_line = 1;                                      /* speaker busy/broken: fall back to the line-out */
     }
-    if (g_cfg.audio_out != 1) {
+    if (want_line) {
         int fd = pcm_open_dev("/dev/snd/pcmC0D0p", RATE, 1), mult = 1;
         if (fd < 0) { fd = pcm_open_dev("/dev/snd/pcmC0D0p", RATE * 3, 3); mult = 3; }
         if (fd >= 0) { sk[n].fd = fd; sk[n].mult = mult; sk[n].name = "lineout"; n++; }
     }
+    spk_amp(n > 0 && !strcmp(sk[0].name, "speaker"));
     return n;
 }
 static void sinks_close(sink_t *sk)
@@ -293,7 +382,7 @@ int audio_busy(void) { return playing || stream_on; }
 #include <arpa/inet.h>
 #include <poll.h>
 #define SRING   (RATE * 2)                  /* 2 s mono ring */
-#define PREBUF  (RATE / 10)                 /* 100 ms */
+#define PREBUF  (RATE / 4)                  /* 250 ms: hotspot jitter is well above 100 ms */
 static int stream_fd = -1;
 static pthread_mutex_t smx = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint32_t stream_bytes = 0;
@@ -341,6 +430,9 @@ static void *stream_thread(void *a)
             out[i * CH] = (int16_t)v; out[i * CH + 1] = (int16_t)v;
         }
         pthread_mutex_lock(&qmx); tone_mix(out, PERIOD); pthread_mutex_unlock(&qmx);
+        { static int last_jack = -2; int j = g_cfg.audio_out == 0 ? jack_state : -1;
+          if (last_jack != -2 && j != last_jack) { sinks_close(sk); nsk = sinks_open(sk); blog("audio: stream -> %s", nsk ? sk[0].name : "nothing"); if (!nsk) break; }
+          last_jack = j; }
         if (sinks_write(sk, out) < 0) { blog("audio: stream: pcm write failed"); break; }
     }
     sinks_close(sk);
@@ -383,6 +475,7 @@ static void *stream_listen(void *a)
 void audio_stream_start(void)
 {
     pthread_once(&once, start_thread);
+    { pthread_t jt; pthread_create(&jt, NULL, jack_thread, NULL); pthread_detach(jt); }
     pthread_t th; pthread_create(&th, NULL, stream_listen, NULL); pthread_detach(th);
 }
 int audio_stream_active(void) { return stream_on; }
