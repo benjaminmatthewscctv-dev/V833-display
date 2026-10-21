@@ -122,6 +122,25 @@ static void node_log(node_t *n, const char *lvl, const char *msg)
     n->c.loghead = (n->c.loghead + 1) % HUB_LOG_N; if (n->c.nlog < HUB_LOG_N) n->c.nlog++;
 }
 
+static hub_chat_t chat[HUB_CHAT_N]; static int chat_n = 0, chat_head = 0; static uint32_t chat_gen_v = 0;
+static void chat_push(const char *who, const char *text)     /* caller holds mx */
+{
+    hub_chat_t *c = &chat[chat_head];
+    strncpy(c->who, who, 7); c->who[7] = 0; strncpy(c->text, text, 239); c->text[239] = 0; c->ms = tick_ms();
+    chat_head = (chat_head + 1) % HUB_CHAT_N; if (chat_n < HUB_CHAT_N) chat_n++;
+    chat_gen_v++;
+}
+int hub_chat_all(hub_chat_t *out, int max)
+{
+    pthread_mutex_lock(&mx);
+    int n = chat_n < max ? chat_n : max;
+    for (int i = 0; i < n; i++) out[i] = chat[(chat_head - n + i + HUB_CHAT_N * 2) % HUB_CHAT_N];
+    pthread_mutex_unlock(&mx);
+    return n;
+}
+uint32_t hub_chat_gen(void) { return chat_gen_v; }
+void hub_chat_local(const char *who, const char *text) { pthread_mutex_lock(&mx); chat_push(who, text); pthread_mutex_unlock(&mx); }
+
 static void handle_line(node_t *n, char *line, int len)
 {
     jtok_t tok[640]; jdoc_t d;                 /* a controls batch of 30 buttons is ~350 tokens */
@@ -242,6 +261,9 @@ static void handle_line(node_t *n, char *line, int len)
         node_send(n, "{\"t\":\"pong\"}");
     } else if (!strcmp(t, "view")) {           /* remote view switch: {"t":"view","name":"radar"} */
         json_str(&d, json_get(&d, 0, "name"), pending_view, sizeof pending_view);
+    } else if (!strcmp(t, "chat")) {           /* {"t":"chat","who":"owner|bimo","text":"..."}: the BIMO conversation */
+        char who[8], text[240]; json_str(&d, json_get(&d, 0, "who"), who, sizeof who); json_str(&d, json_get(&d, 0, "text"), text, sizeof text);
+        if (text[0]) chat_push(who[0] ? who : "bimo", text);
     } else if (!strcmp(t, "tone")) {           /* {"t":"tone","name":"notify"} */
         char nm[16]; json_str(&d, json_get(&d, 0, "name"), nm, sizeof nm);
         extern void audio_pattern(const char *);

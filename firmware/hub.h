@@ -22,11 +22,13 @@
  *    "mph":..,"hdg":deg,"course":deg,"sats":n,"vis":n,"hdop":..,"acc":m,"utc":"HH:MM:SS"}   (a position source)
  *   {"t":"nav","active":true,"status":"driving","dest":"...","step":"Turn right onto ...","dist":"0.4 mi",
  *    "remaining":"12 mi","eta":"18:40","where":"..."}                              (driving directions)
+ *   {"t":"chat","who":"owner|bimo","text":"..."}                         (a line of the BIMO conversation, see view_hub.c)
  *   {"t":"ping"}
  *  display -> node
  *   {"t":"hello","name":"BIMO-DISPLAY","ver":"..."}
  *   {"t":"ctrl","id":"rec","v":1}
  *   {"t":"cmd","id":"nav_go","text":"123 Main St"}                           (a control with text)
+ *   {"t":"cmd","id":"bimo_chat","text":"..."}                               (the owner talking to BIMO from the display)
  *   {"t":"pong"}
  */
 #ifndef BIMO_HUB_H
@@ -38,6 +40,8 @@
 #define HUB_MAX_CTRL    32
 #define HUB_LOG_N       40
 #define HUB_EVT_N       24
+#define HUB_CHAT_N      12
+typedef struct { char who[8]; char text[240]; uint32_t ms; } hub_chat_t;   /* one line of the BIMO conversation */
 
 typedef struct {
     char key[24], label[32], unit[12];
@@ -121,5 +125,8 @@ uint32_t hub_gps_gen(void);
 void hub_nav(nav_t *out);
 uint32_t hub_nav_gen(void);
 void hub_send_cmd(int id, const char *ctrl_id, const char *text);   /* {"t":"cmd",...} to one node */
+int  hub_chat_all(hub_chat_t *out, int max);                        /* the conversation, oldest first; returns count */
+uint32_t hub_chat_gen(void);
+void hub_chat_local(const char *who, const char *text);              /* add a line from the display itself (echo of what was typed) */
 
 #endif

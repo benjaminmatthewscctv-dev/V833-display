@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import subprocess
+import threading
 import sys
 import time
 import urllib.request
@@ -137,6 +138,15 @@ def main():
                 hub.event("NAVIGATE", str(r.get("message") or r.get("error") or v)[:90], "info" if r.get("ok") else "warn")
             except Exception as e:  # noqa
                 hub.log("nav: %s" % e, "warn")
+        elif cid == "bimo_chat":                                # the display's BIMO view: the owner talking to him; the deck answers and trains him
+            def converse(text=str(v)):
+                try:
+                    r = http_json(args.hub + "/bimo/converse", {"text": text, "speak": True, "surface": "display"}, timeout=150)
+                    hub.send({"t": "chat", "who": "bimo", "text": str(r.get("text") or r.get("error") or "...")[:230]})
+                    hub.log("bimo: %s" % (r.get("via") or "answered"))
+                except Exception as e:  # noqa
+                    hub.send({"t": "chat", "who": "bimo", "text": "(the deck could not reach me: %s)" % str(e)[:80]}); hub.log("bimo: %s" % e, "warn")
+            threading.Thread(target=converse, daemon=True).start()
         elif cid == "nav_stop":
             try: r = http_json(args.hub + "/nav/stop", {}, timeout=10); hub.log("nav: %s" % (r.get("message") or "stopped"))
             except Exception as e: hub.log("nav: %s" % e, "warn")  # noqa
