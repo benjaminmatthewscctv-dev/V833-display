@@ -190,6 +190,20 @@ in the config; SYSTEM has the calibrate button. Injected taps (`tap` message) go
 - The firmware restarts itself after an update with a detached `sh` (`detach_sh`: setsid, fds closed); the 16 s watchdog
   is not an issue because the new binary is up within ~2 s.
 
+## 8c. Conversation + the phone (2026-10-21, afternoon)
+
+- **BIMO view chat**: a conversation panel above the tiles. SEND -> `{"t":"cmd","id":"bimo_chat","text"}` to the deck node
+  (role `deck`, else `bimo`); the deck's `deck_agent.py` POSTs `/bimo/converse` on the cyberdeck app and sends both lines
+  back as `{"t":"chat","who":"owner|bimo","text"}` (12-line ring, `hub_chat_all`). The deck answers from BIMO's brain
+  (speaker "owner") or, when his Pi is out of reach, from the deck's mind wearing his personality; the reply is spoken by the
+  deck's voice on the display / car, and every exchange is appended to `~/.config/cyberdeck/bimo_exchanges.jsonl` and POSTed
+  to his mind's `/deck/exchange` (the dataset his model is built from; retried while offline).
+- **Front camera**: software AE through the sensor subdev's private ioctl `VIDIOC_VIN_SENSOR_EXP_GAIN` (0xc01056fd, see
+  camera.c); `bimo-update.py --cam` shows luma / exposure / gain / WB. Only steps while DECK or CAMS shows the front camera.
+- **Phone**: DeckD 2.8 (AI-Cyberdeck `android/deckd`, package `com.cyberdeck.bimo`) replaces `clients/android`: BIMO display
+  tool (mirror 5833, media audio 5835 with 3.5 mm auto-switch, GPS + sensors + controls 5834, direct or via the Pi's relay)
+  and "Hey BIMO" (routing to the deck's nav, conversation through `/bimo/converse`).
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send
