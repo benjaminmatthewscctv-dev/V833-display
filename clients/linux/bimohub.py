@@ -61,15 +61,21 @@ def scan_for_display(port=HUB_PORT, hint_file=None):
     hint = hint_file or os.path.expanduser("~/bimo/.display_host")
     try:
         ip = open(hint).read().strip().split()[0]
-        if ip and _port_open(ip, port, 1.5): return ip
+        if ip and not ip.startswith("127.") and _port_open(ip, port, 1.5): return ip
     except (OSError, IndexError):
+        pass
+    own = set()
+    try:                                       # never this host itself: the deck's relay (display_audio.py) listens on the display's ports
+        import subprocess, re
+        for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)/", subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True, timeout=5).stdout): own.add(m.group(1))
+    except Exception:
         pass
     found = []
     for net in _local_subnets():
         lock = threading.Lock(); ths = []
         def probe(i):
             ip = "%s.%d" % (net, i)
-            if _port_open(ip, port): 
+            if ip not in own and _port_open(ip, port): 
                 with lock: found.append(ip)
         for i in range(1, 255):
             t = threading.Thread(target=probe, args=(i,), daemon=True); t.start(); ths.append(t)
