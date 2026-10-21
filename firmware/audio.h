@@ -2,6 +2,7 @@
  * asynchronous tone generator for alerts (raw ALSA ioctls, no libasound). */
 #ifndef BIMO_AUDIO_H
 #define BIMO_AUDIO_H
+#include <stdint.h>
 void audio_init(void);                        /* set codec controls on card 0; safe no-op on failure */
 void audio_set_volume(int pct);               /* 0..100 -> 'digital volume' */
 /* Queue a tone (Hz, ms, 0..100 gain). Non-blocking; played by a worker thread.
@@ -11,4 +12,7 @@ void audio_pattern(const char *name);         /* "radar_k", "radar_ka", "laser",
 int  audio_busy(void);
 void audio_stream_start(void);               /* TCP PORT_AUDIO: raw S16LE mono 16 kHz in -> speaker (audio.c) */
 int  audio_stream_active(void);
+int  audio_mic_open(int rate, int *ch_out);   /* the codec microphone (hw:0,0) at rate; mono, or stereo when the codec insists (*ch_out) */
+int  audio_mic_read(int fd, int16_t *buf, int frames);   /* frames read (interleaved by *ch_out), 0 at end, -1 error */
+void audio_mic_close(int fd);
 #endif

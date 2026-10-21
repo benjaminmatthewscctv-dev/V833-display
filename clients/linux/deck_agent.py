@@ -168,6 +168,46 @@ def main():
     hub.on_control(on_control)
     hub.start()
 
+    # ---- the display's microphone (voice.c): TCP 5837, "BMV1 rate=16000 ch=1 name=..<newline>" + raw S16LE PCM to EOF.
+    # The take goes to the cyberdeck app's /bimo/listen (faster-whisper -> BIMO -> spoken reply on the display); both lines
+    # come back to the display's BIMO view as chat messages.
+    def voice_take(c, peer):
+        try:
+            c.settimeout(20)
+            f = c.makefile("rb"); hdr = f.readline().decode("utf-8", "replace").strip()
+            if not hdr.startswith("BMV1"): c.close(); return
+            pcm = bytearray()
+            while True:
+                d = c.recv(8192)
+                if not d: break
+                pcm += d
+                if len(pcm) > 16000 * 2 * 20: break
+            try: c.sendall(b"ok" + bytes([10]))
+            except OSError: pass
+            hub.log("voice: %.1f s from %s" % (len(pcm) / 32000.0, peer))
+            if len(pcm) < 16000: hub.send({"t": "chat", "who": "bimo", "text": "(I heard nothing)"}); return
+            req = urllib.request.Request(args.hub + "/bimo/listen?surface=display", data=bytes(pcm), headers={"Content-Type": "audio/pcm"}, method="POST")
+            with urllib.request.urlopen(req, timeout=200) as r: res = json.loads(r.read().decode() or "{}")
+            heard = str(res.get("heard") or "").strip()
+            if heard: hub.send({"t": "chat", "who": "owner", "text": heard[:230]})
+            hub.send({"t": "chat", "who": "bimo", "text": str(res.get("text") or res.get("error") or "(no answer)")[:230]})
+            hub.log("voice: %s" % (res.get("via") or res.get("error") or "answered"))
+        except Exception as e:  # noqa
+            hub.send({"t": "chat", "who": "bimo", "text": "(voice failed: %s)" % str(e)[:80]}); hub.log("voice: %s" % e, "warn")
+        finally:
+            try: c.close()
+            except OSError: pass
+
+    def voice_listen():
+        import socket
+        ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try: ls.bind(("", 5837)); ls.listen(2)
+        except OSError as e: hub.log("voice port 5837: %s" % e, "warn"); return
+        while True:
+            c, peer = ls.accept()
+            threading.Thread(target=voice_take, args=(c, peer[0]), daemon=True).start()
+    threading.Thread(target=voice_listen, daemon=True).start()
+
     def gps_messages(rep):
         """the cyberdeck app's /gps -> one hub 'gps' message per receiver (src deck, recv uno-q|giga|phone)"""
         out = []

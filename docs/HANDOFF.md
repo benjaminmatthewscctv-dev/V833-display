@@ -204,6 +204,17 @@ in the config; SYSTEM has the calibrate button. Injected taps (`tap` message) go
   tool (mirror 5833, media audio 5835 with 3.5 mm auto-switch, GPS + sensors + controls 5834, direct or via the Pi's relay)
   and "Hey BIMO" (routing to the deck's nav, conversation through `/bimo/converse`).
 
+## 8d. Voice conversation on the display (built 2026-10-21, to flash)
+
+- BIMO view: **TALK** (push-to-talk) next to the text box. `voice.c` opens the codec microphone (hw:0,0, 16 kHz mono,
+  `audio_mic_open`), connects to the deck node's address on TCP **5837**, sends `BMV1 rate=16000 ch=1 name=..` + raw PCM as
+  it records; the take ends on STOP, ~1.2 s of silence after speech, 6 s of nothing, or 15 s. A level bar shows the mic.
+- Deck: `deck_agent.py` listens on 5837, POSTs the PCM to the cyberdeck app's `/bimo/listen` (faster-whisper on the home PC
+  -> `/bimo/converse`: his brain or the deck's mind as him, every exchange recorded and fed to `/deck/exchange`), and sends
+  what it heard + the answer back as chat lines; the answer is spoken by the deck's voice on the display / car.
+- Flash when the display is back: `~/bimo/flash-display.sh` on the Pi (staged build in `~/deck-stage/bimo-firmware/bimo`), or
+  `python tools/bimo-update.py --install` from this laptop on the display's network.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send

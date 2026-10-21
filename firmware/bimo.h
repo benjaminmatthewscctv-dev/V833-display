@@ -26,6 +26,7 @@
 #define PORT_HUB     5834   /* TCP: JSON-lines control bus              */
 #define PORT_AUDIO   5835   /* TCP: raw PCM in (S16LE mono 16 kHz) -> speaker, see audio.c */
 #define PORT_UPDATE  5836   /* TCP: firmware update (update.c), needs cfg update_key */
+/* 5837 = the DECK's voice port (voice.h): this display streams its microphone there */
 
 /* ---------- theme: graphite + amber, "mission control" ---------- */
 #define C_BG       lv_color_hex(0x090b0f)

@@ -112,6 +112,48 @@ static int pcm_open_dev(const char *dev, int rate, int mult)
     return fd;
 }
 
+/* ---------------- microphone (capture) ---------------- */
+static int mic_open_ch(int rate, int ch)
+{
+    int fd = open("/dev/snd/pcmC0D0c", O_RDWR | O_CLOEXEC); if (fd < 0) return -1;
+    struct snd_pcm_hw_params hw; p_init(&hw);
+    p_mask(&hw, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+    p_mask(&hw, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
+    p_mask(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD);
+    p_int(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, ch);
+    p_int(&hw, SNDRV_PCM_HW_PARAM_RATE, rate);
+    p_int(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 320);
+    p_int(&hw, SNDRV_PCM_HW_PARAM_PERIODS, 8);
+    if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) { close(fd); return -1; }
+    struct snd_pcm_sw_params sw; memset(&sw, 0, sizeof sw);
+    sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE; sw.period_step = 1; sw.avail_min = 320; sw.start_threshold = 1; sw.stop_threshold = 320 * 8;
+    ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw);
+    if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) { close(fd); return -1; }
+    return fd;
+}
+int audio_mic_open(int rate, int *ch_out)
+{
+    /* the codec's capture route: MIC1 boost + gain were set in audio_init; make sure the ADC is on the mic */
+    int c = open("/dev/snd/controlC0", O_RDWR);
+    if (c >= 0) { set_ctl(c, "Left Input Mixer MIC1 Boost Switch", 1); set_ctl(c, "MIC1 gain volume", 28); set_ctl(c, "ADC gain volume", 3); close(c); }
+    int fd = mic_open_ch(rate, 1), ch = 1;
+    if (fd < 0) { fd = mic_open_ch(rate, 2); ch = 2; }
+    if (fd >= 0 && ch_out) *ch_out = ch;
+    return fd;
+}
+int audio_mic_read(int fd, int16_t *buf, int frames)
+{
+    struct snd_xferi x; x.buf = buf; x.frames = frames; x.result = 0;
+    for (int tries = 0; tries < 3; tries++) {
+        if (ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &x) >= 0) return (int)x.result;
+        if (errno == EPIPE) { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE); continue; }   /* overrun: recover */
+        if (errno == EINTR) continue;
+        return -1;
+    }
+    return -1;
+}
+void audio_mic_close(int fd) { if (fd >= 0) { ioctl(fd, SNDRV_PCM_IOCTL_DROP); close(fd); } }
+
 /* ---------------- outputs ----------------
  * speaker  = I2S card 1 (hw:1,0) through the external amp, 16 kHz only
  * line-out = the codec, card 0 (hw:0,0): the AUX/line output on the car harness.

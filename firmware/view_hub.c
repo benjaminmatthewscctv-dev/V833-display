@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "voice.h"
 
 #define MAX_TILES HUB_MAX_TELEM
 #define MAX_CTL   HUB_MAX_CTRL
@@ -19,7 +20,7 @@ typedef struct {
     lv_obj_t *logp, *log_lbl[12];
     int node_id; uint32_t gen_seen; int ctl_layout_gen;
     /* BIMO view only: talk to him through the deck (cmd bimo_chat -> /bimo/converse -> chat lines back) */
-    lv_obj_t *chatp, *chat_lbl[6], *chat_ta, *chat_btn; uint32_t chat_gen; int chat_pending; uint32_t chat_sent_ms;
+    lv_obj_t *chatp, *chat_lbl[6], *chat_ta, *chat_btn, *talk_btn, *talk_bar; uint32_t chat_gen; int chat_pending; uint32_t chat_sent_ms; int talk_seen;
 } hubview_t;
 
 static hubview_t hv_bimo = { "bimo", "BIMO  ·  PI 5", "run bimo_agent.py on the Pi (hub role 'bimo')" };
@@ -53,6 +54,16 @@ static void chat_send_cb(lv_event_t *e)
     lv_textarea_set_text(h->chat_ta, "");
     lv_obj_send_event(h->chat_ta, LV_EVENT_READY, NULL);   /* the keyboard folds away */
 }
+static void talk_cb(lv_event_t *e)
+{
+    hubview_t *h = (hubview_t *)lv_event_get_user_data(e);
+    int st = voice_state();
+    if (st == 1 || st == 2 || st == 3) { voice_stop(); return; }
+    hub_client_t cl;
+    if (hub_client_by_role("deck", &cl) != 0) { ui_toast("BIMO", "no deck on the hub to listen", C_WARN); return; }
+    if (voice_start(cl.ip) == 0) { h->chat_pending = 0; h->talk_seen = 0; }
+    else ui_toast("BIMO", voice_error(), C_WARN);
+}
 static void chat_build(lv_obj_t *c, hubview_t *h)
 {
     h->chatp = ui_panel(c, 620, CHAT_H);
@@ -64,7 +75,12 @@ static void chat_build(lv_obj_t *c, hubview_t *h)
         lv_label_set_long_mode(h->chat_lbl[i], LV_LABEL_LONG_DOT); lv_obj_set_width(h->chat_lbl[i], 600);
         lv_obj_align(h->chat_lbl[i], LV_ALIGN_TOP_LEFT, 0, 22 + i * 22);
     }
-    h->chat_ta = lv_textarea_create(h->chatp); lv_obj_set_size(h->chat_ta, 470, 40); lv_obj_align(h->chat_ta, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    h->talk_btn = ui_button(h->chatp, "TALK", 110, 40, C_OK); lv_obj_align(h->talk_btn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_add_event_cb(h->talk_btn, talk_cb, LV_EVENT_CLICKED, h);
+    h->talk_bar = lv_bar_create(h->chatp); lv_obj_set_size(h->talk_bar, 110, 4); lv_obj_align(h->talk_bar, LV_ALIGN_BOTTOM_LEFT, 0, -44);
+    lv_obj_set_style_bg_color(h->talk_bar, C_LINE, LV_PART_MAIN); lv_obj_set_style_bg_color(h->talk_bar, C_OK, LV_PART_INDICATOR);
+    lv_bar_set_range(h->talk_bar, 0, 100); lv_obj_add_flag(h->talk_bar, LV_OBJ_FLAG_HIDDEN);
+    h->chat_ta = lv_textarea_create(h->chatp); lv_obj_set_size(h->chat_ta, 350, 40); lv_obj_align(h->chat_ta, LV_ALIGN_BOTTOM_LEFT, 120, 0);
     lv_textarea_set_one_line(h->chat_ta, 1); lv_textarea_set_placeholder_text(h->chat_ta, "say something to BIMO");
     lv_obj_set_style_bg_color(h->chat_ta, C_BG2, 0); lv_obj_set_style_text_color(h->chat_ta, C_FG, 0); lv_obj_set_style_border_color(h->chat_ta, C_LINE2, 0);
     lv_obj_set_style_text_font(h->chat_ta, F_SM, 0); ui_keyboard_attach(h->chat_ta);
@@ -72,9 +88,24 @@ static void chat_build(lv_obj_t *c, hubview_t *h)
     lv_obj_add_event_cb(h->chat_btn, chat_send_cb, LV_EVENT_CLICKED, h);
     h->chat_gen = 0; h->chat_pending = 0;
 }
+static void talk_refresh(hubview_t *h)
+{
+    int st = voice_state();
+    lv_obj_t *lbl = lv_obj_get_child(h->talk_btn, 0);
+    static int shown = -2;
+    if (st == 2 || st == 3) { lv_obj_clear_flag(h->talk_bar, LV_OBJ_FLAG_HIDDEN); lv_bar_set_value(h->talk_bar, voice_level(), LV_ANIM_OFF); ui_mark_dirty(); }
+    else lv_obj_add_flag(h->talk_bar, LV_OBJ_FLAG_HIDDEN);
+    if (st == shown) return;
+    shown = st;
+    lv_label_set_text(lbl, st == 1 ? "..." : st == 2 ? "LISTEN" : st == 3 ? "STOP" : "TALK");
+    if (st == 4 && !h->talk_seen) { h->talk_seen = 1; h->chat_pending = 1; h->chat_sent_ms = tick_ms(); h->chat_gen = 0; }   /* the deck will echo what it heard, then answer */
+    if (st == -1) { ui_toast("BIMO", voice_error(), C_WARN); }
+    ui_mark_dirty();
+}
 static void chat_refresh(hubview_t *h)
 {
     if (!h->chatp) return;
+    talk_refresh(h);
     uint32_t g = hub_chat_gen();
     if (g == h->chat_gen && !(h->chat_pending && tick_ms() - h->chat_sent_ms > 500)) return;
     h->chat_gen = g;
@@ -89,7 +120,7 @@ static void chat_refresh(hubview_t *h)
             lv_label_set_text_fmt(h->chat_lbl[i], "%s  %s", owner ? "YOU " : "BIMO", l->text);
             lv_obj_set_style_text_color(h->chat_lbl[i], owner ? C_FG2 : C_ACCENT, 0);
         } else if (i == show && extra) {
-            lv_label_set_text(h->chat_lbl[i], tick_ms() - h->chat_sent_ms > 90000 ? "BIMO  (no answer - is the deck online?)" : "BIMO  thinking...");
+            lv_label_set_text(h->chat_lbl[i], tick_ms() - h->chat_sent_ms > 90000 ? "BIMO  (no answer - is the deck online?)" : voice_state() == 4 ? "BIMO  listening to you..." : "BIMO  thinking...");
             lv_obj_set_style_text_color(h->chat_lbl[i], C_MUTED, 0);
         } else lv_label_set_text(h->chat_lbl[i], "");
     }
