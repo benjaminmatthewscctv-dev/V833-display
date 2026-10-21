@@ -13,7 +13,7 @@
 #include "lvgl/lvgl.h"
 #include "camera.h"
 
-#define BIMO_VERSION      "1.0.0"
+#define BIMO_VERSION      "1.1.0"
 #define BIMO_NAME         "BIMO-DISPLAY"
 
 /* logical UI geometry (landscape) */
@@ -24,6 +24,8 @@
 #define PORT_BEACON  5832   /* UDP broadcast: display announces itself */
 #define PORT_MIRROR  5833   /* TCP: MJPEG / framed mirror stream in     */
 #define PORT_HUB     5834   /* TCP: JSON-lines control bus              */
+#define PORT_AUDIO   5835   /* TCP: raw PCM in (S16LE mono 16 kHz) -> speaker, see audio.c */
+#define PORT_UPDATE  5836   /* TCP: firmware update (update.c), needs cfg update_key */
 
 /* ---------- theme: graphite + amber, "mission control" ---------- */
 #define C_BG       lv_color_hex(0x090b0f)
@@ -96,6 +98,8 @@ typedef struct {
     int   gps_src;          /* GPS view source: 0 auto, 1 deck, 2 phone */
     int   gps_log;          /* 1 = log fixes to the SD card (1 Hz CSV) */
     int   gps_map;          /* GPS view: 1 = MAP (the deck's map stream), 0 = DETAILS */
+    int   audio_out;        /* stream/tone output: 0 = speaker + car line-out, 1 = speaker only, 2 = line-out only */
+    char  update_key[48];   /* shared secret for wireless updates on PORT_UPDATE (empty = updates disabled) */
     int   gps_full;         /* GPS view MAP mode: 1 = the map fills the whole screen (rail + top bar hidden), 0 = beside the readout */
     cam_params_t cam[2];    /* 0 front, 1 rear */
 } bimo_cfg_t;

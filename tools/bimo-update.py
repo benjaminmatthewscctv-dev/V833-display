@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""bimo-update.py - push a BIMO firmware build to the V833 display over the network (no USB, no adb).
+
+    python tools/bimo-update.py                      # firmware/bimo -> display, run it now (dev test; a reboot goes back to NOR)
+    python tools/bimo-update.py --install            # also write it to NOR (extend tail) so it survives reboots, then restart into it
+    python tools/bimo-update.py --install --reboot   # flash, then reboot the display
+    python tools/bimo-update.py --ping               # is the display there, which version runs
+    python tools/bimo-update.py --restart            # restart the running /tmp/bimo
+    python tools/bimo-update.py --host 192.168.1.78 path/to/bimo
+
+The display listens on TCP 5836 (update.c). It is found through --host, the BIMO_DISPLAY environment
+variable, ~/bimo/.display_host (the cyberdeck's note of the last address), or the UDP beacon on 5832.
+The shared key comes from --key, BIMO_UPDATE_KEY, or the first line of ~/.bimo-update.key
+(same value as update_key= in the display's /etc/bimo.conf). Only python3 is needed.
+"""
+import argparse, hashlib, json, os, socket, sys, time
+
+PORT_UPDATE, PORT_BEACON = 5836, 5832
+HOME = os.path.expanduser("~")
+KEY_FILE = os.path.join(HOME, ".bimo-update.key")
+HOST_FILE = os.path.join(HOME, "bimo", ".display_host")
+
+
+def read_key(arg):
+    if arg: return arg.strip()
+    if os.environ.get("BIMO_UPDATE_KEY"): return os.environ["BIMO_UPDATE_KEY"].strip()
+    try: return open(KEY_FILE).readline().strip()
+    except OSError: sys.exit("no update key: pass --key, set BIMO_UPDATE_KEY or write it to %s" % KEY_FILE)
+
+
+def port_open(ip, port, timeout=1.5):
+    try:
+        s = socket.create_connection((ip, port), timeout=timeout); s.close(); return True
+    except OSError: return False
+
+
+def discover(timeout=5.0):
+    """the display's beacon: {"bimo":"display","name":..,"ip":..} broadcast on UDP 5832 every 2 s"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try: s.bind(("", PORT_BEACON))
+    except OSError: return None
+    s.settimeout(timeout)
+    try:
+        while True:
+            data, addr = s.recvfrom(512)
+            try: j = json.loads(data.decode("utf-8", "replace"))
+            except ValueError: continue
+            if j.get("bimo") == "display": return j.get("ip") or addr[0]
+    except socket.timeout: return None
+    finally: s.close()
+
+
+def find_host(arg):
+    if arg: return arg
+    if os.environ.get("BIMO_DISPLAY"): return os.environ["BIMO_DISPLAY"]
+    try:
+        ip = open(HOST_FILE).read().split()[0]
+        if port_open(ip, PORT_UPDATE): return ip
+    except (OSError, IndexError): pass
+    for cand in ("192.168.7.1", "192.168.43.1"):             # USB tether, the display's own AP
+        if port_open(cand, PORT_UPDATE, 0.7): return cand
+    print("looking for the display's beacon (5 s)...", flush=True)
+    ip = discover()
+    if not ip: sys.exit("display not found: pass --host <address>")
+    return ip
+
+
+def talk(host, header, body=b"", timeout=60):
+    s = socket.create_connection((host, PORT_UPDATE), timeout=10)
+    s.settimeout(timeout)
+    s.sendall(header.encode() + b"\n")
+    if body:
+        n = 0
+        while n < len(body):
+            sent = s.send(body[n:n + 65536]); n += sent
+            if sent and n % (1 << 20) < 65536: print("  sent %d KB" % (n // 1024), flush=True)
+    f = s.makefile("r", encoding="utf-8", errors="replace")
+    last = None
+    for line in f:
+        line = line.rstrip(); print("  display: " + line, flush=True); last = line
+        if line.startswith(("DONE", "ERR", "PONG")): break
+    s.close()
+    return last or ""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("binary", nargs="?", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "firmware", "bimo"))
+    ap.add_argument("--host"); ap.add_argument("--key")
+    ap.add_argument("--install", action="store_true", help="write to NOR as well (persistent)")
+    ap.add_argument("--stage", action="store_true", help="only upload + verify to /tmp/bimo_new")
+    ap.add_argument("--reboot", action="store_true", help="with --install: reboot instead of a live restart")
+    ap.add_argument("--ping", action="store_true"); ap.add_argument("--restart", action="store_true")
+    a = ap.parse_args()
+    key = read_key(a.key); host = find_host(a.host)
+    print("display at %s" % host)
+    if a.ping: r = talk(host, "BIMOUPD1 key=%s cmd=ping" % key, timeout=10); sys.exit(0 if r.startswith("PONG") else 1)
+    if a.restart: r = talk(host, "BIMOUPD1 key=%s cmd=restart" % key, timeout=10); sys.exit(0 if r.startswith("DONE") else 1)
+    data = open(a.binary, "rb").read()
+    md5 = hashlib.md5(data).hexdigest()
+    mode = "stage" if a.stage else "install" if a.install else "run"
+    print("%s: %d bytes md5 %s -> %s" % (os.path.basename(a.binary), len(data), md5, mode))
+    hdr = "BIMOUPD1 key=%s size=%d md5=%s mode=%s reboot=%d" % (key, len(data), md5, mode, 1 if a.reboot else 0)
+    t0 = time.time()
+    r = talk(host, hdr, data, timeout=180)
+    print("%s in %.1f s" % ("ok" if r.startswith("DONE") else "FAILED", time.time() - t0))
+    if r.startswith("DONE") and mode != "stage" and not a.reboot:
+        time.sleep(6)
+        print("ping:", "alive" if port_open(host, PORT_UPDATE, 3) else "not back yet (watch for the beacon)")
+    sys.exit(0 if r.startswith("DONE") else 1)
+
+
+if __name__ == "__main__":
+    main()

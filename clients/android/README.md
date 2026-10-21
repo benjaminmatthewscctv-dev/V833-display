@@ -1,7 +1,10 @@
-# BIMO Mirror (Android)
+# BIMO Link (Android)
 
-Streams the phone screen to the BIMO display and lets the display tap, swipe
-and press Back/Home/Recents/volume on the phone.
+The phone's link to the BIMO display, Android-Auto style without the rest: screen mirror (the display can
+tap, swipe and press Back/Home/Recents/volume on the phone), the phone's media audio on the display's speaker
+and the car stereo, and live sensors + GPS on the display's hub. Each part is a checkbox; the target is the
+display itself ("direct") or the cyberdeck Pi ("via cyberdeck": the Pi relays everything and mixes the audio
+with its own voice prompts).
 
 ## Build
 Open `clients/android` in Android Studio (Hedgehog or newer), let it sync, then
@@ -25,3 +28,9 @@ API 34 are needed.
 - `TouchService` — AccessibilityService that turns the display's normalized
   touch events into `dispatchGesture` taps/swipes and global key actions.
 - `Proto` — the 12-byte framing shared with the display and the Linux client.
+- `AudioStreamer` — MediaProjection playback capture (media / game / navigation usages) → S16LE mono 16 kHz →
+  TCP 5835 (silence is not sent). Needs RECORD_AUDIO; apps that opt out of capture are silent.
+- `SensorHub` — hub client (TCP 5834, role `phone`): accel / gyro / compass / pressure / light / battery as
+  telemetry, the phone's GPS as a `gps` source (`src: phone`) once a second. Needs the location permission.
+- Target mode: "Display direct" uses the display address (blank = beacon discovery); "Via cyberdeck" uses the
+  Pi's address (hotspot) - the Pi's `display_audio.py` listens on the same three ports and forwards them.

@@ -26,6 +26,7 @@
 #include <sys/resource.h>
 #include <pthread.h>
 #include "ui_internal.h"
+#include "update.h"
 
 cam_t *g_front, *g_rear;
 volatile int g_dirty = 1;
@@ -442,6 +443,7 @@ int main(int argc, char **argv)
     cfg_load();
     sd_init();
     audio_init();
+    audio_stream_start();
     set_brightness(g_cfg.brightness);
 
     int rc = ion_disp_init();
@@ -467,6 +469,7 @@ int main(int argc, char **argv)
 
     mirror_init(UI_W, UI_H);
     hub_init();
+    update_init();
     net_init();
 
     ui_build();

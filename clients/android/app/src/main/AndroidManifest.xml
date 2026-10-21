@@ -3,11 +3,15 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <application
-        android:label="BIMO Mirror"
+        android:label="BIMO Link"
         android:icon="@android:drawable/ic_menu_view"
         android:theme="@style/Theme.Material3.Dark.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
@@ -17,7 +21,7 @@
             </intent-filter>
         </activity>
         <service android:name=".MirrorService"
-            android:foregroundServiceType="mediaProjection"
+            android:foregroundServiceType="mediaProjection|location"
             android:exported="false" />
         <service android:name=".TouchService"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"

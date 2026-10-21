@@ -1,13 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent" android:layout_height="match_parent"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent">
+<LinearLayout
+    android:layout_width="match_parent" android:layout_height="wrap_content"
     android:orientation="vertical" android:padding="24dp" android:gravity="top">
     <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
-        android:text="BIMO MIRROR" android:textSize="22sp" android:letterSpacing="0.2" android:textStyle="bold" />
+        android:text="BIMO LINK" android:textSize="22sp" android:letterSpacing="0.2" android:textStyle="bold" />
     <TextView android:id="@+id/status" android:layout_width="match_parent" android:layout_height="wrap_content"
         android:layout_marginTop="8dp" android:text="idle" />
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="20dp"
+        android:text="SEND TO" android:textSize="12sp" android:letterSpacing="0.15" />
+    <Spinner android:id="@+id/target" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" />
     <EditText android:id="@+id/host" android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:layout_marginTop="24dp" android:hint="display address (blank = auto-discover)" android:inputType="textUri" />
+        android:layout_marginTop="8dp" android:hint="display address (blank = auto-discover)" android:inputType="textUri" />
+    <EditText android:id="@+id/deck_host" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="4dp" android:hint="cyberdeck (Pi) address for 'via cyberdeck'" android:inputType="textUri" />
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="20dp"
+        android:text="WHAT" android:textSize="12sp" android:letterSpacing="0.15" />
+    <CheckBox android:id="@+id/cb_mirror" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="Mirror this screen to the display" android:checked="true" />
+    <CheckBox android:id="@+id/cb_audio" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="Play this phone's media audio on the display / car stereo" android:checked="true" />
+    <CheckBox android:id="@+id/cb_sensors" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="Share live sensors + GPS with the display" android:checked="true" />
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="12dp">
         <TextView android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="Width" />
         <Spinner android:id="@+id/width" android:layout_width="0dp" android:layout_weight="2" android:layout_height="wrap_content" />
@@ -21,11 +36,12 @@
         <SeekBar android:id="@+id/fps" android:layout_width="0dp" android:layout_weight="2" android:layout_height="wrap_content" android:max="30" android:progress="15" />
     </LinearLayout>
     <Button android:id="@+id/start" android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:layout_marginTop="24dp" android:text="START MIRROR" />
+        android:layout_marginTop="24dp" android:text="START" />
     <Button android:id="@+id/stop" android:layout_width="match_parent" android:layout_height="wrap_content"
         android:layout_marginTop="8dp" android:text="STOP" />
     <Button android:id="@+id/touch" android:layout_width="match_parent" android:layout_height="wrap_content"
         android:layout_marginTop="24dp" android:text="ENABLE TOUCH FROM DISPLAY (accessibility)" />
     <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="24dp"
-        android:textSize="12sp" android:text="Join the display's wifi (BIMO-DECK) or the same network. The display listens on TCP 5833 and announces itself on UDP 5832. Touch from the display needs the accessibility service enabled once." />
+        android:textSize="12sp" android:text="Direct: join the display's wifi (BIMO-DECK) or the same network; it is found by its beacon (UDP 5832). Via cyberdeck: the Pi's address on the shared hotspot; the Pi relays mirror (5833), sensors (5834) and audio (5835) to the display and mixes the audio with its own voice. Media audio uses Android's playback capture: apps that block capture stay silent. Touch from the display needs the accessibility service enabled once." />
 </LinearLayout>
+</ScrollView>

@@ -266,10 +266,10 @@ void cfg_load(void)
 #define S(key, field) if (!strcmp(k, key)) { strncpy(g_cfg.field, v, sizeof(g_cfg.field) - 1); continue; }
 #define I(key, field) if (!strcmp(k, key)) { g_cfg.field = atoi(v); continue; }
         S("wifi_mode", wifi_mode) S("ap_ssid", ap_ssid) S("ap_pass", ap_pass)
-        S("sta_ssid", sta_ssid) S("sta_pass", sta_pass) S("sta_bssid", sta_bssid) S("sta_avoid", sta_avoid) S("hostname", hostname)
+        S("sta_ssid", sta_ssid) S("sta_pass", sta_pass) S("sta_bssid", sta_bssid) S("sta_avoid", sta_avoid) S("hostname", hostname) S("update_key", update_key)
         I("usb_tether", usb_tether) I("brightness", brightness) I("rear_takeover", rear_takeover)
         I("mirror_touch", mirror_touch) I("radar_tone", radar_tone) I("mirror_fit", mirror_fit)
-        I("touch_hi_sens", touch_hi_sens) I("gps_src", gps_src) I("gps_log", gps_log) I("gps_map", gps_map) I("gps_full", gps_full)
+        I("touch_hi_sens", touch_hi_sens) I("gps_src", gps_src) I("gps_log", gps_log) I("gps_map", gps_map) I("gps_full", gps_full) I("audio_out", audio_out)
         if (!strncmp(k, "cam", 3) && (k[3] == '0' || k[3] == '1') && k[4] == '_') {
             cam_params_t *cp = &g_cfg.cam[k[3] - '0']; const char *f = k + 5; int iv = atoi(v);
             if (!strcmp(f, "wb_auto")) cp->wb_auto = iv; else if (!strcmp(f, "gain_r")) cp->gain_r = iv;
@@ -303,6 +303,8 @@ void cfg_save(void)
             g_cfg.mirror_fit);
     fprintf(f, "sta_bssid=%s\n", g_cfg.sta_bssid);
     fprintf(f, "sta_avoid=%s\n", g_cfg.sta_avoid);
+    fprintf(f, "update_key=%s\n", g_cfg.update_key);
+    fprintf(f, "audio_out=%d\n", g_cfg.audio_out);
     fprintf(f, "touch_hi_sens=%d\n", g_cfg.touch_hi_sens);
     fprintf(f, "gps_src=%d\ngps_log=%d\ngps_map=%d\ngps_full=%d\n", g_cfg.gps_src, g_cfg.gps_log, g_cfg.gps_map, g_cfg.gps_full);
     for (int i = 0; i < 2; i++) {

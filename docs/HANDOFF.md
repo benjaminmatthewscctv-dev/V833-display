@@ -171,6 +171,25 @@ in the config; SYSTEM has the calibrate button. Injected taps (`tap` message) go
 - The GT911 kernel driver is unusable; the app owns the i2c bus for touch.
 - 2.4 GHz WiFi is slow on this radio; prefer 5 GHz, the display's own AP, or the USB NCM link (Linux hosts).
 
+## 8b. 1.1.0 (2026-10-21): full-screen map, audio in, wireless updates
+
+- **GPS view**: MAP mode fills the screen (`gps_full=1`, default): the top bar hides, the **rail stays** (`ui_fullscreen(2)`,
+  rail full height), the canvas is 1448x720 at x=RAIL_W. X top-right -> the 960x640 map beside the readout, FULL back.
+  `mirror_set_output` / `mirror_set_active` send the framed source an ACK `{"t":"ack","w","h"}` so the deck's renderer
+  (`display_map.py`) re-modes its page to the canvas size - no letterboxing.
+- **Audio in, TCP 5835** (`audio.c`): raw S16LE mono 16 kHz. Outputs = speaker (card 1) + codec line-out (card 0 = the
+  car AUX on the harness; opened at 16 kHz or 48 kHz x3 if the codec refuses 16 kHz), cfg `audio_out` 0 both / 1 speaker /
+  2 line-out. One client at a time, 100 ms pre-buffer, tones mixed in, idle client dropped after 60 s.
+- **Update, TCP 5836** (`update.c`): `BIMOUPD1 key=.. size=.. md5=.. mode=run|install|stage [reboot=1]` + the binary.
+  `run` = replace /tmp/bimo and restart (dev); `install` = also the NOR extend tail exactly like install-bimo.ps1
+  (write, drop caches, md5 from /dev/mtd4, rewrite once, rewrite /etc/tc_hook count) then restart or reboot.
+  Refused while `update_key` is empty in `/etc/bimo.conf`. Client: `tools/bimo-update.py` / `deploy/update-bimo.ps1`;
+  key in `~/.bimo-update.key` (laptop + Pi). The Pi relays 5836 (and 5833/5834/5835) so the laptop / home PC update
+  through the Pi with `--host <pi>` when they are not on the display's network.
+- **Phone app** = BIMO Link (`clients/android`): mirror + media audio + sensors/GPS, direct or via the Pi.
+- The firmware restarts itself after an update with a detached `sh` (`detach_sh`: setsid, fds closed); the 16 s watchdog
+  is not an issue because the new binary is up within ~2 s.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send

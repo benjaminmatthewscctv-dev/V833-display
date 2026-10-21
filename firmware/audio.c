@@ -92,16 +92,16 @@ static void p_int(struct snd_pcm_hw_params *p, int param, unsigned val)
 #define RATE 16000
 #define CH 2
 #define PERIOD 512
-static int pcm_open(void)
+static int pcm_open_dev(const char *dev, int rate, int mult)
 {
-    int fd = open("/dev/snd/pcmC1D0p", O_RDWR); if (fd < 0) return -1;
+    int fd = open(dev, O_RDWR | O_CLOEXEC); if (fd < 0) return -1;
     struct snd_pcm_hw_params hw; p_init(&hw);
     p_mask(&hw, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
     p_mask(&hw, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
     p_mask(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD);
     p_int(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, CH);
-    p_int(&hw, SNDRV_PCM_HW_PARAM_RATE, RATE);
-    p_int(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, PERIOD);
+    p_int(&hw, SNDRV_PCM_HW_PARAM_RATE, rate);
+    p_int(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, PERIOD * mult);
     p_int(&hw, SNDRV_PCM_HW_PARAM_PERIODS, 4);
     if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) { close(fd); return -1; }
     struct snd_pcm_sw_params sw; memset(&sw, 0, sizeof sw);
@@ -112,12 +112,96 @@ static int pcm_open(void)
     return fd;
 }
 
-/* ---------------- tone queue ---------------- */
+/* ---------------- outputs ----------------
+ * speaker  = I2S card 1 (hw:1,0) through the external amp, 16 kHz only
+ * line-out = the codec, card 0 (hw:0,0): the AUX/line output on the car harness.
+ *            Opened at 16 kHz, or at 48 kHz with every frame repeated 3x when the
+ *            codec refuses 16 kHz. cfg audio_out: 0 both, 1 speaker, 2 line-out. */
+typedef struct { int fd; int mult; const char *name; } sink_t;
+#define NSINK 2
+static int sinks_open(sink_t *sk)
+{
+    int n = 0;
+    for (int i = 0; i < NSINK; i++) sk[i].fd = -1;
+    if (g_cfg.audio_out != 2) {
+        int fd = pcm_open_dev("/dev/snd/pcmC1D0p", RATE, 1);
+        if (fd >= 0) { sk[n].fd = fd; sk[n].mult = 1; sk[n].name = "speaker"; n++; }
+    }
+    if (g_cfg.audio_out != 1) {
+        int fd = pcm_open_dev("/dev/snd/pcmC0D0p", RATE, 1), mult = 1;
+        if (fd < 0) { fd = pcm_open_dev("/dev/snd/pcmC0D0p", RATE * 3, 3); mult = 3; }
+        if (fd >= 0) { sk[n].fd = fd; sk[n].mult = mult; sk[n].name = "lineout"; n++; }
+    }
+    return n;
+}
+static void sinks_close(sink_t *sk)
+{
+    for (int i = 0; i < NSINK; i++) if (sk[i].fd >= 0) { ioctl(sk[i].fd, SNDRV_PCM_IOCTL_DRAIN); close(sk[i].fd); sk[i].fd = -1; }
+}
+static int pcm_write(int fd, int16_t *buf, int frames)
+{
+    struct snd_xferi x; x.buf = buf; x.frames = frames; x.result = 0;
+    if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x) < 0) {
+        if (errno == EPIPE) { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE); return 0; }   /* underrun: recovered, frame dropped */
+        return -1;
+    }
+    return 0;
+}
+/* one PERIOD of stereo frames to every open sink; -1 when all of them failed */
+static int sinks_write(sink_t *sk, int16_t *buf)
+{
+    static int16_t up[PERIOD * 3 * CH];
+    int ok = 0, any = 0;
+    for (int i = 0; i < NSINK; i++) {
+        if (sk[i].fd < 0) continue;
+        any = 1;
+        if (sk[i].mult == 1) { if (pcm_write(sk[i].fd, buf, PERIOD) == 0) ok++; continue; }
+        for (int f = 0; f < PERIOD; f++)
+            for (int r = 0; r < 3; r++) { up[(f * 3 + r) * CH] = buf[f * CH]; up[(f * 3 + r) * CH + 1] = buf[f * CH + 1]; }
+        if (pcm_write(sk[i].fd, up, PERIOD * 3) == 0) ok++;
+    }
+    return any && !ok ? -1 : 0;
+}
+
+/* ---------------- tone generator (shared by the tone player and the stream mixer) ---------------- */
 typedef struct { int freq, ms, gain; } seg_t;
 static seg_t q[16]; static int qr = 0, qw = 0;
 static pthread_mutex_t qmx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  qcv = PTHREAD_COND_INITIALIZER;
 static volatile int playing = 0;
+static volatile int stream_on = 0;          /* a PCM stream client owns the device; tones are mixed into it */
+static int cur_on = 0; static seg_t cur; static long cur_total, cur_done; static double cur_ph;
+
+static inline int16_t clip16(int v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v; }
+
+/* add the queued tones into n stereo frames of buf; caller holds qmx; 1 if anything was active */
+static int tone_mix(int16_t *buf, int n)
+{
+    int any = 0;
+    for (int i = 0; i < n; i++) {
+        if (!cur_on) {
+            if (qr == qw) break;
+            cur = q[qr]; qr = (qr + 1) % 16;
+            cur_total = (long)cur.ms * RATE / 1000; cur_done = 0; cur_ph = 0;
+            if (cur_total <= 0) continue;
+            cur_on = 1;
+        }
+        any = 1;
+        double amp = 14000.0 * cur.gain / 100.0 * g_gain_pct / 100.0;
+        double step = 2 * M_PI * cur.freq / RATE;
+        long k = cur_done;
+        double env = 1.0;                                  /* 4 ms fade in/out */
+        if (k < 64) env = k / 64.0; else if (cur_total - k < 64) env = (cur_total - k) / 64.0;
+        if (env < 0) env = 0;
+        int v = cur.freq ? (int)(sin(cur_ph) * amp * env) : 0;
+        cur_ph += step; if (cur_ph > 2 * M_PI) cur_ph -= 2 * M_PI;
+        buf[i * CH]     = clip16(buf[i * CH] + v);
+        buf[i * CH + 1] = clip16(buf[i * CH + 1] + v);
+        if (++cur_done >= cur_total) cur_on = 0;
+    }
+    return any;
+}
+static int tone_pending(void) { return cur_on || qr != qw; }
 
 static void *tone_thread(void *a)
 {
@@ -125,39 +209,19 @@ static void *tone_thread(void *a)
     static int16_t buf[PERIOD * CH];
     for (;;) {
         pthread_mutex_lock(&qmx);
-        while (qr == qw) pthread_cond_wait(&qcv, &qmx);
+        while (!tone_pending() || stream_on) pthread_cond_wait(&qcv, &qmx);
         pthread_mutex_unlock(&qmx);
-        int fd = pcm_open();
-        if (fd < 0) { pthread_mutex_lock(&qmx); qr = qw; pthread_mutex_unlock(&qmx); sleep(1); continue; }
+        sink_t sk[NSINK];
+        if (sinks_open(sk) == 0) { pthread_mutex_lock(&qmx); qr = qw; cur_on = 0; pthread_mutex_unlock(&qmx); sleep(1); continue; }
         playing = 1;
-        double ph = 0;
         for (;;) {
-            pthread_mutex_lock(&qmx);
-            if (qr == qw) { pthread_mutex_unlock(&qmx); break; }
-            seg_t s = q[qr]; qr = (qr + 1) % 16;
-            pthread_mutex_unlock(&qmx);
-            long total = (long)s.ms * RATE / 1000, done = 0;
-            double step = 2 * M_PI * s.freq / RATE; double amp = 14000.0 * s.gain / 100.0 * g_gain_pct / 100.0;
-            while (done < total) {
-                for (int i = 0; i < PERIOD; i++) {
-                    long k = done + i;
-                    double env = 1.0;                                  /* 4 ms fade in/out */
-                    if (k < 64) env = k / 64.0; else if (total - k < 64) env = (total - k) / 64.0;
-                    if (env < 0) env = 0;
-                    int16_t v = s.freq ? (int16_t)(sin(ph) * amp * env) : 0;
-                    ph += step; if (ph > 2 * M_PI) ph -= 2 * M_PI;
-                    buf[i * CH] = v; buf[i * CH + 1] = v;
-                }
-                struct snd_xferi x; x.buf = buf; x.frames = PERIOD; x.result = 0;
-                if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x) < 0) {
-                    if (errno == EPIPE) { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE); continue; }
-                    break;
-                }
-                done += PERIOD;
-            }
+            if (stream_on) break;                          /* the stream player takes the queue over */
+            memset(buf, 0, sizeof buf);
+            pthread_mutex_lock(&qmx); int any = tone_mix(buf, PERIOD); pthread_mutex_unlock(&qmx);
+            if (!any) break;
+            if (sinks_write(sk, buf) < 0) break;
         }
-        ioctl(fd, SNDRV_PCM_IOCTL_DRAIN);
-        close(fd);
+        sinks_close(sk);
         playing = 0;
     }
     return NULL;
@@ -173,7 +237,114 @@ void audio_tone(int freq_hz, int ms, int gain)
     pthread_cond_signal(&qcv);
     pthread_mutex_unlock(&qmx);
 }
-int audio_busy(void) { return playing; }
+int audio_busy(void) { return playing || stream_on; }
+
+/* ---------------- PCM stream in: TCP PORT_AUDIO -> speaker ----------------
+ * One client at a time (a new connection replaces the old one). Payload is raw
+ * S16LE mono 16 kHz, no header. ~100 ms is buffered before playback starts and
+ * again after every gap; the deck's display_audio.py feeds its "bimo_display"
+ * sink monitor here, so anything played to that sink (voice, nav prompts)
+ * comes out of this speaker. Tones are mixed in while a client is connected. */
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#define SRING   (RATE * 2)                  /* 2 s mono ring */
+#define PREBUF  (RATE / 10)                 /* 100 ms */
+static int stream_fd = -1;
+static pthread_mutex_t smx = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint32_t stream_bytes = 0;
+
+static void *stream_thread(void *a)
+{
+    int fd = (int)(intptr_t)a;
+    int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    static int16_t ring[SRING]; static int16_t out[PERIOD * CH]; static uint8_t tmp[4096];
+    unsigned rr = 0, rw = 0, filled = 0; int pre = 1, odd = -1;
+    uint32_t last_rx = tick_ms(), t_conn = last_rx;
+    sink_t sk[NSINK]; int nsk = 0, tries = 0;
+    stream_on = 1;
+    pthread_mutex_lock(&qmx); pthread_cond_signal(&qcv); pthread_mutex_unlock(&qmx);   /* wake the tone thread so it lets go */
+    while ((nsk = sinks_open(sk)) == 0 && tries++ < 30) usleep(50000);
+    if (nsk == 0) { blog("audio: stream: outputs busy, dropping client"); goto out; }
+    blog("audio: stream -> %s%s%s", sk[0].name, nsk > 1 ? " + " : "", nsk > 1 ? sk[1].name : "");
+    for (;;) {
+        struct pollfd p = { fd, POLLIN, 0 };
+        int want_write = (pre ? filled >= PREBUF : filled >= PERIOD);
+        pthread_mutex_lock(&qmx); int tp = tone_pending(); pthread_mutex_unlock(&qmx);
+        int wait_ms = (want_write || tp) ? 0 : 20;
+        int pr = poll(&p, 1, filled >= SRING - 2048 ? 0 : wait_ms);
+        if (pr > 0 && (p.revents & POLLIN) && filled < SRING - 2048) {
+            int r = (int)recv(fd, tmp, sizeof tmp, 0);
+            if (r == 0) break;
+            if (r < 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
+            last_rx = tick_ms(); stream_bytes += (uint32_t)r;
+            int i = 0;
+            if (odd >= 0 && r > 0) { ring[rw] = (int16_t)(odd | (tmp[0] << 8)); rw = (rw + 1) % SRING; filled++; odd = -1; i = 1; }
+            for (; i + 1 < r; i += 2) { ring[rw] = (int16_t)(tmp[i] | (tmp[i + 1] << 8)); rw = (rw + 1) % SRING; filled++; }
+            if (i < r) odd = tmp[i];
+            continue;
+        }
+        if (pr > 0 && (p.revents & (POLLHUP | POLLERR))) break;
+        if (tick_ms() - last_rx > 60000) { blog("audio: stream: idle 60 s, closing"); break; }
+        /* gap: a short clip ended mid-buffer -> play what we have padded with silence */
+        if (!want_write && filled > 0 && tick_ms() - last_rx > 150) want_write = 1;
+        if (!want_write && filled == 0 && !tp) { pre = 1; continue; }
+        if (!want_write && !tp) continue;
+        pre = 0;
+        for (int i = 0; i < PERIOD; i++) {
+            int v = 0;
+            if (filled) { v = ring[rr] * g_gain_pct / 100; rr = (rr + 1) % SRING; filled--; }
+            out[i * CH] = (int16_t)v; out[i * CH + 1] = (int16_t)v;
+        }
+        pthread_mutex_lock(&qmx); tone_mix(out, PERIOD); pthread_mutex_unlock(&qmx);
+        if (sinks_write(sk, out) < 0) { blog("audio: stream: pcm write failed"); break; }
+    }
+    sinks_close(sk);
+out:
+    blog("audio: stream client gone after %u s, %u KB", (tick_ms() - t_conn) / 1000, stream_bytes / 1024);
+    pthread_mutex_lock(&smx); if (stream_fd == fd) stream_fd = -1; pthread_mutex_unlock(&smx);
+    close(fd);
+    stream_on = 0;
+    pthread_mutex_lock(&qmx); pthread_cond_signal(&qcv); pthread_mutex_unlock(&qmx);
+    return NULL;
+}
+
+static void *stream_listen(void *a)
+{
+    (void)a;
+    int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET; sa.sin_port = htons(PORT_AUDIO); sa.sin_addr.s_addr = INADDR_ANY;
+    int tries = 0;
+    while (bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0) { if (++tries > 30) { blog("audio: bind failed"); return NULL; } usleep(500000); }
+    if (listen(ls, 2) < 0) return NULL;
+    blog("audio: stream listening on %d", PORT_AUDIO);
+    for (;;) {
+        struct sockaddr_in ca; socklen_t cl = sizeof ca;
+        int fd = accept4(ls, (struct sockaddr *)&ca, &cl, SOCK_CLOEXEC);
+        if (fd < 0) { usleep(100000); continue; }
+        pthread_mutex_lock(&smx);
+        if (stream_fd >= 0) { shutdown(stream_fd, SHUT_RDWR); }    /* the old client's thread exits and frees the speaker */
+        stream_fd = fd;
+        pthread_mutex_unlock(&smx);
+        for (int i = 0; i < 40 && stream_on; i++) usleep(50000);
+        blog("audio: stream client %s", inet_ntoa(ca.sin_addr));
+        stream_bytes = 0;
+        pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 128 * 1024);
+        pthread_t th; pthread_create(&th, &at, stream_thread, (void *)(intptr_t)fd); pthread_detach(th);
+    }
+    return NULL;
+}
+void audio_stream_start(void)
+{
+    pthread_once(&once, start_thread);
+    pthread_t th; pthread_create(&th, NULL, stream_listen, NULL); pthread_detach(th);
+}
+int audio_stream_active(void) { return stream_on; }
+
 void audio_pattern(const char *name)
 {
     if (!strcmp(name, "radar_k"))       { for (int i = 0; i < 3; i++) { audio_tone(1800, 90, 80); audio_tone(0, 70, 0); } }

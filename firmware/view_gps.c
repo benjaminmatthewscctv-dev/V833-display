@@ -81,8 +81,8 @@ static void stop_cb(lv_event_t *e)
 static void map_layout(void)
 {
     int full = map_mode && g_cfg.gps_full;
-    if (map_built) ui_fullscreen(full);
-    if (full) { map_cw = UI_W; map_ch = UI_H; lv_obj_set_pos(map_cv, 0, 0); }
+    if (map_built) ui_fullscreen(full ? 2 : 0);       /* 2: the rail stays, the top bar goes */
+    if (full) { map_cw = UI_W - RAIL_W; map_ch = UI_H; lv_obj_set_pos(map_cv, 0, 0); }
     else      { map_cw = MAP_W; map_ch = MAP_H; lv_obj_set_pos(map_cv, MAP_X, 0); }
     lv_obj_set_size(map_cv, map_cw, map_ch);
     lv_obj_set_style_radius(map_cv, full ? 0 : 6, 0);

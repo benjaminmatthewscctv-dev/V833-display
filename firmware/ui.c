@@ -619,10 +619,18 @@ void ui_set_cam_pause_for_view(void)
 void ui_fullscreen(int on)
 {
     fullscreen = on;
-    if (on) { lv_obj_add_flag(topbar, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(rail, LV_OBJ_FLAG_HIDDEN);
-              lv_obj_set_pos(content, 0, 0); lv_obj_set_size(content, UI_W, UI_H); }
-    else    { lv_obj_clear_flag(topbar, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(rail, LV_OBJ_FLAG_HIDDEN);
-              lv_obj_set_pos(content, CONTENT_X, CONTENT_Y); lv_obj_set_size(content, CONTENT_W, CONTENT_H); }
+    if (on == 2) {      /* top bar hidden, the rail stays (full height) so the views remain one tap away */
+        lv_obj_add_flag(topbar, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(rail, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(rail, 0, 0); lv_obj_set_size(rail, RAIL_W, UI_H);
+        lv_obj_set_pos(content, RAIL_W, 0); lv_obj_set_size(content, UI_W - RAIL_W, UI_H);
+    } else if (on) {
+        lv_obj_add_flag(topbar, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(rail, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(content, 0, 0); lv_obj_set_size(content, UI_W, UI_H);
+    } else {
+        lv_obj_clear_flag(topbar, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(rail, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(rail, 0, TOP_H); lv_obj_set_size(rail, RAIL_W, UI_H - TOP_H);
+        lv_obj_set_pos(content, CONTENT_X, CONTENT_Y); lv_obj_set_size(content, CONTENT_W, CONTENT_H);
+    }
     ui_mark_dirty();
 }
 int ui_is_fullscreen(void) { return fullscreen; }

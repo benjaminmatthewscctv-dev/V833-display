@@ -32,15 +32,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
- * Captures the screen with MediaProjection, JPEG-compresses frames and streams
- * them to the BIMO display with the framed protocol. Reads touch/key messages
- * back and hands them to TouchService (accessibility) for injection.
+ * The phone's link to the display: screen mirror (MediaProjection -> JPEG -> framed BMR1 on 5833),
+ * media audio (AudioStreamer -> 5835) and live sensors / GPS (SensorHub -> 5834). Each part is
+ * optional. The target is either the display itself ("direct") or the cyberdeck Pi, which relays
+ * all three ports to the display and mixes the audio with its own voice ("via cyberdeck").
  */
 class MirrorService : Service() {
     companion object {
         const val TAG = "BimoMirror"
         const val EXTRA_CODE = "code"; const val EXTRA_DATA = "data"; const val EXTRA_HOST = "host"
         const val EXTRA_WIDTH = "width"; const val EXTRA_QUALITY = "quality"; const val EXTRA_FPS = "fps"
+        const val EXTRA_MIRROR = "mirror"; const val EXTRA_AUDIO = "audio"; const val EXTRA_SENSORS = "sensors"
         const val ACTION_STOP = "com.bimo.mirror.STOP"
         @Volatile var status: String = "idle"
         @Volatile var running = false
@@ -52,11 +54,14 @@ class MirrorService : Service() {
     private var vdisplay: VirtualDisplay? = null
     private var reader: ImageReader? = null
     private var socket: Socket? = null
+    private var audio: AudioStreamer? = null
+    private var sensors: SensorHub? = null
     private val stop = AtomicBoolean(false)
     private var handlerThread: HandlerThread? = null
     @Volatile private var latest: ByteArray? = null
     private val frameLock = Object()
     private var screenW = 0; private var screenH = 0
+    @Volatile private var resolvedHost = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -65,17 +70,30 @@ class MirrorService : Service() {
         if (intent == null) return START_NOT_STICKY
         startForegroundWithNotification()
         val code = intent.getIntExtra(EXTRA_CODE, 0)
-        val data = intent.getParcelableExtra<Intent>(EXTRA_DATA) ?: return START_NOT_STICKY
+        val data = intent.getParcelableExtra<Intent>(EXTRA_DATA)
         val host = intent.getStringExtra(EXTRA_HOST) ?: ""
         val targetW = intent.getIntExtra(EXTRA_WIDTH, 720)
         val quality = intent.getIntExtra(EXTRA_QUALITY, 60)
         val maxFps = intent.getIntExtra(EXTRA_FPS, 15)
+        val wantMirror = intent.getBooleanExtra(EXTRA_MIRROR, true)
+        val wantAudio = intent.getBooleanExtra(EXTRA_AUDIO, false)
+        val wantSensors = intent.getBooleanExtra(EXTRA_SENSORS, false)
         running = true; stop.set(false)
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projection = mpm.getMediaProjection(code, data)
-        projection?.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, null)
-        startCapture(targetW, quality)
-        thread(name = "bimo-net") { netLoop(host, maxFps) }
+        if ((wantMirror || wantAudio) && data != null) {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            projection = mpm.getMediaProjection(code, data)
+            projection?.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, null)
+        }
+        thread(name = "bimo-start") {
+            var h = host
+            if (h.isBlank()) { setStatus("discovering display..."); while (!stop.get() && h.isBlank()) h = discover() ?: "" }
+            if (stop.get()) return@thread
+            resolvedHost = h
+            if (wantMirror && projection != null) { startCapture(targetW, quality); thread(name = "bimo-net") { netLoop(h, maxFps) } }
+            if (wantAudio && projection != null) { audio = AudioStreamer(projection!!, h) { setStatus(it) }.also { it.start() } }
+            if (wantSensors) { sensors = SensorHub(this, h) { setStatus(it) }.also { it.start() } }
+            if (!wantMirror && !wantAudio && !wantSensors) { setStatus("nothing selected"); stopSelf() }
+        }
         return START_NOT_STICKY
     }
 
@@ -118,10 +136,8 @@ class MirrorService : Service() {
         } catch (e: Exception) { null }
     }
 
-    private fun netLoop(hostIn: String, maxFps: Int) {
+    private fun netLoop(host: String, maxFps: Int) {
         while (!stop.get()) {
-            var host = hostIn
-            if (host.isBlank()) { setStatus("discovering display..."); host = discover() ?: continue }
             try {
                 setStatus("connecting to $host")
                 val s = Socket(); s.tcpNoDelay = true
@@ -175,17 +191,19 @@ class MirrorService : Service() {
         val stopIntent = PendingIntent.getService(this, 1, Intent(this, MirrorService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE)
         val n: Notification = Notification.Builder(this, "mirror")
-            .setContentTitle("BIMO Mirror").setContentText("Streaming screen to the display")
+            .setContentTitle("BIMO Mirror").setContentText("Linked to the BIMO display")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .addAction(Notification.Action.Builder(null, "Stop", stopIntent).build())
             .setOngoing(true).build()
-        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) else startForeground(1, n)
+        val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, types) else startForeground(1, n)
     }
 
     override fun onDestroy() {
         stop.set(true); running = false
         synchronized(frameLock) { frameLock.notifyAll() }
         try { socket?.close() } catch (_: Exception) {}
+        audio?.stop(); sensors?.stop()
         vdisplay?.release(); reader?.close(); projection?.stop(); handlerThread?.quitSafely()
         setStatus("stopped")
         super.onDestroy()

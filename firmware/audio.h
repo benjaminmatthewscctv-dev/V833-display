@@ -9,4 +9,6 @@ void audio_set_volume(int pct);               /* 0..100 -> 'digital volume' */
 void audio_tone(int freq_hz, int ms, int gain);
 void audio_pattern(const char *name);         /* "radar_k", "radar_ka", "laser", "notify", "ok", "err" */
 int  audio_busy(void);
+void audio_stream_start(void);               /* TCP PORT_AUDIO: raw S16LE mono 16 kHz in -> speaker (audio.c) */
+int  audio_stream_active(void);
 #endif

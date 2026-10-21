@@ -1,0 +1,224 @@
+/* update.c - wireless firmware updates over TCP PORT_UPDATE (5836).
+ *
+ * Protocol (text header line, then the payload):
+ *   BIMOUPD1 key=<update_key> size=<bytes> md5=<hex> mode=run|install|stage [reboot=1]\n
+ *   <size bytes of the new bimo binary>
+ * Replies are lines: "RECV ok", "MD5 ok", "FLASH ok blocks=N", "DONE <what>" or "ERR <why>".
+ *   stage   - leave the verified file at /tmp/bimo_new
+ *   run     - replace /tmp/bimo and restart into it (dev test; a reboot goes back to the NOR copy)
+ *   install - also write it to the extend partition tail (NOR, /dev/mtdblock4 @ block 2048) exactly
+ *             like deploy/install-bimo.ps1: write, drop caches, md5 from /dev/mtd4, rewrite once,
+ *             then rewrite /etc/tc_hook's block count. reboot=1 reboots instead of a live restart.
+ *   BIMOUPD1 key=<k> cmd=ping\n     -> "PONG name=.. ver=.. size=<running binary size>"
+ *   BIMOUPD1 key=<k> cmd=restart\n  -> restarts /tmp/bimo as is
+ * The key is cfg update_key in /etc/bimo.conf; while it is empty every request is refused. */
+#include "bimo.h"
+#include "update.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+
+#define STAGE   "/tmp/bimo_new"
+#define PART    "/tmp/bimo_new.part"
+#define RUNNING "/tmp/bimo"
+#define MAX_BIN (7 * 1024 * 1024)        /* extend tail budget after the /usr squashfs */
+#define TC_HOOK "/etc/tc_hook"
+
+static const char hook_text[] =
+"#!/bin/sh\n"
+"# /etc/tc_hook - sourced by S12app INSTEAD of sdvcam (S12app also disables the\n"
+"# watchdog when this file exists). Loads BIMO Command OS from the extend tail (@8MB)\n"
+"# via dd (no decompressor needed) and launches it. Written by update.c / install-bimo.ps1.\n"
+"echo \"tc_hook: BIMO mode $(/bin/date 2>/dev/null)\" > /tmp/tc_hook_ran 2>/dev/null\n"
+"/bin/dd if=/dev/mtdblock4 bs=4096 skip=2048 count=%d of=/tmp/bimo 2>>/tmp/tc_hook_ran\n"
+"/bin/chmod 777 /tmp/bimo\n"
+"/tmp/bimo </dev/null >/tmp/bimo.log 2>&1 &\n"
+"echo \"tc_hook: launched /tmp/bimo pid $!\" >> /tmp/tc_hook_ran\n";
+
+static void reply(int fd, const char *fmt, ...)
+{
+    char b[300]; va_list ap; va_start(ap, fmt); int n = vsnprintf(b, sizeof b - 2, fmt, ap); va_end(ap);
+    if (n < 0) return; if (n > (int)sizeof b - 2) n = sizeof b - 2;
+    b[n++] = '\n';
+    send(fd, b, n, MSG_NOSIGNAL);
+}
+static int rd_line(int fd, char *b, int n)
+{
+    int i = 0;
+    while (i < n - 1) {
+        char c; int r = (int)recv(fd, &c, 1, 0);
+        if (r <= 0) return -1;
+        if (c == '\n') break;
+        if (c != '\r') b[i++] = c;
+    }
+    b[i] = 0; return i;
+}
+static void kv(const char *line, const char *key, char *out, int n)
+{
+    out[0] = 0;
+    char pat[32]; snprintf(pat, sizeof pat, " %s=", key);
+    const char *p = strstr(line, pat); if (!p) return;
+    p += strlen(pat); int i = 0;
+    while (*p && *p != ' ' && i < n - 1) out[i++] = *p++;
+    out[i] = 0;
+}
+static int sh_out(const char *cmd, char *out, int n)
+{
+    FILE *p = popen(cmd, "r"); if (!p) return -1;
+    size_t r = fread(out, 1, n - 1, p); out[r] = 0;
+    int rc = pclose(p);
+    out[strcspn(out, "\r\n")] = 0;
+    return rc;
+}
+/* run a shell command detached from this process (survives our exit; no inherited fds) */
+static void detach_sh(const char *cmd)
+{
+    pid_t p = fork();
+    if (p == 0) {
+        setsid();
+        for (int i = 3; i < 1024; i++) close(i);
+        int nul = open("/dev/null", O_RDWR); if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+        execl("/bin/sh", "sh", "-c", cmd, (char *)0);
+        _exit(127);
+    }
+}
+static long file_size(const char *p) { struct stat st; return stat(p, &st) == 0 ? (long)st.st_size : -1; }
+
+static void write_hook(int blocks)
+{
+    char *txt = NULL; size_t n = 0; FILE *f = fopen(TC_HOOK, "r");
+    if (f) { txt = malloc(8192); if (txt) { n = fread(txt, 1, 8191, f); txt[n] = 0; } fclose(f); }
+    char buf[8192];
+    char *c = txt ? strstr(txt, "count=") : NULL;
+    if (c) {
+        /* keep the existing hook, replace only the digits of count= */
+        char *d = c + 6; while (*d >= '0' && *d <= '9') d++;
+        snprintf(buf, sizeof buf, "%.*scount=%d%s", (int)(c - txt), txt, blocks, d);
+    } else snprintf(buf, sizeof buf, hook_text, blocks);
+    free(txt);
+    f = fopen(TC_HOOK ".tmp", "w");
+    if (f) { fputs(buf, f); fclose(f); chmod(TC_HOOK ".tmp", 0755); rename(TC_HOOK ".tmp", TC_HOOK); sync(); }
+}
+
+static int flash_install(int fd, int *blocks_out)
+{
+    long sz = file_size(STAGE);
+    if (sz <= 0 || sz > MAX_BIN) { reply(fd, "ERR size %ld outside the extend tail budget", sz); return -1; }
+    int blocks = (int)((sz + 4095) / 4096);
+    char want[80], got[80], cmd[200];
+    sh_out("dd if=" STAGE " bs=4096 conv=sync 2>/dev/null | md5sum", want, sizeof want);
+    if (strlen(want) < 32) { reply(fd, "ERR md5sum unavailable"); return -1; }
+    int ok = 0;
+    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+        system("dd if=" STAGE " of=/dev/mtdblock4 bs=4096 seek=2048 conv=sync 2>/dev/null; sync; sleep 2; echo 3 > /proc/sys/vm/drop_caches");
+        snprintf(cmd, sizeof cmd, "dd if=/dev/mtd4 bs=4096 skip=2048 count=%d 2>/dev/null | md5sum", blocks);
+        sh_out(cmd, got, sizeof got);
+        ok = !strncmp(want, got, 32);
+        if (!ok) reply(fd, "VERIFY mismatch (%.8s != %.8s)%s", got, want, attempt ? "" : ", rewriting once");
+    }
+    if (!ok) { reply(fd, "ERR flash verify failed; tc_hook untouched, the previous image still boots"); return -1; }
+    write_hook(blocks);
+    *blocks_out = blocks;
+    return 0;
+}
+
+static void *client_thread(void *a)
+{
+    int fd = (int)(intptr_t)a;
+    int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    struct timeval tv = { 20, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    char line[400], key[64], v[64], md5[40], mode[16], cmd[16];
+    line[0] = ' ';
+    if (rd_line(fd, line + 1, sizeof line - 1) < 0) goto done;
+    if (strncmp(line + 1, "BIMOUPD1 ", 9)) { reply(fd, "ERR not a BIMOUPD1 request"); goto done; }
+    kv(line, "key", key, sizeof key);
+    if (!g_cfg.update_key[0]) { reply(fd, "ERR updates disabled: no update_key in /etc/bimo.conf"); blog("update: refused (no key set)"); goto done; }
+    if (strcmp(key, g_cfg.update_key)) { reply(fd, "ERR bad key"); blog("update: refused (bad key)"); sleep(2); goto done; }
+    kv(line, "cmd", cmd, sizeof cmd);
+    if (!strcmp(cmd, "ping")) { reply(fd, "PONG name=%s ver=%s size=%ld", g_cfg.hostname, BIMO_VERSION, file_size(RUNNING)); goto done; }
+    if (!strcmp(cmd, "restart")) {
+        reply(fd, "DONE restarting"); blog("update: restart requested");
+        detach_sh("sleep 1; killall bimo; sleep 1; " RUNNING " </dev/null >/tmp/bimo.log 2>&1 &");
+        goto done;
+    }
+    kv(line, "size", v, sizeof v); long size = atol(v);
+    kv(line, "md5", md5, sizeof md5);
+    kv(line, "mode", mode, sizeof mode); if (!mode[0]) strcpy(mode, "stage");
+    kv(line, "reboot", v, sizeof v); int reboot = atoi(v);
+    if (size <= 0 || size > MAX_BIN) { reply(fd, "ERR bad size"); goto done; }
+    if (strlen(md5) != 32) { reply(fd, "ERR md5 must be 32 hex chars"); goto done; }
+    blog("update: %s %ld bytes from a client", mode, size);
+    int out = open(PART, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    if (out < 0) { reply(fd, "ERR cannot write %s", PART); goto done; }
+    static uint8_t buf[16384]; long got = 0;
+    while (got < size) {
+        int want = (int)(size - got < (long)sizeof buf ? size - got : (long)sizeof buf);
+        int r = (int)recv(fd, buf, want, 0);
+        if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
+        if (write(out, buf, r) != r) { close(out); reply(fd, "ERR short write (tmpfs full?)"); goto done; }
+        got += r;
+    }
+    fsync(out); close(out);
+    if (got != size) { reply(fd, "ERR received %ld of %ld bytes", got, size); goto done; }
+    reply(fd, "RECV ok");
+    char sum[80]; sh_out("md5sum " PART, sum, sizeof sum);
+    if (strncmp(sum, md5, 32)) { reply(fd, "ERR md5 mismatch (%.8s)", sum); unlink(PART); goto done; }
+    rename(PART, STAGE); chmod(STAGE, 0755);
+    reply(fd, "MD5 ok");
+    if (!strcmp(mode, "stage")) { reply(fd, "DONE staged at " STAGE); goto done; }
+    if (!strcmp(mode, "install")) {
+        int blocks = 0;
+        if (flash_install(fd, &blocks) < 0) goto done;
+        reply(fd, "FLASH ok blocks=%d", blocks);
+        blog("update: flashed %d blocks to the extend tail", blocks);
+        if (reboot) {
+            reply(fd, "DONE rebooting");
+            detach_sh("sleep 1; killall bimo hostapd udhcpd wpa_supplicant udhcpc 2>/dev/null; ifconfig wlan0 down 2>/dev/null; rmmod bcmdhd 2>/dev/null; sync; sleep 1; reboot -f");
+            goto done;
+        }
+    } else if (strcmp(mode, "run")) { reply(fd, "ERR unknown mode %s", mode); goto done; }
+    reply(fd, "DONE restarting into the new build");
+    blog("update: restarting into " STAGE);
+    detach_sh("sleep 1; mv " STAGE " " RUNNING "; chmod 755 " RUNNING "; killall bimo; sleep 1; " RUNNING " </dev/null >/tmp/bimo.log 2>&1 &");
+done:
+    usleep(200000);
+    close(fd);
+    return NULL;
+}
+
+static void *listen_thread(void *a)
+{
+    (void)a;
+    int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET; sa.sin_port = htons(PORT_UPDATE); sa.sin_addr.s_addr = INADDR_ANY;
+    int tries = 0;
+    while (bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0) { if (++tries > 30) { blog("update: bind failed"); return NULL; } usleep(500000); }
+    if (listen(ls, 2) < 0) return NULL;
+    blog("update: listening on %d (%s)", PORT_UPDATE, g_cfg.update_key[0] ? "key set" : "no key: disabled");
+    for (;;) {
+        struct sockaddr_in ca; socklen_t cl = sizeof ca;
+        int fd = accept4(ls, (struct sockaddr *)&ca, &cl, SOCK_CLOEXEC);
+        if (fd < 0) { usleep(100000); continue; }
+        blog("update: connection from %s", inet_ntoa(ca.sin_addr));
+        pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 128 * 1024);
+        pthread_t th; pthread_create(&th, &at, client_thread, (void *)(intptr_t)fd); pthread_detach(th);
+    }
+    return NULL;
+}
+void update_init(void)
+{
+    pthread_t th; pthread_create(&th, NULL, listen_thread, NULL); pthread_detach(th);
+}
