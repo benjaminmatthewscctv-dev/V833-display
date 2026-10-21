@@ -41,6 +41,7 @@ struct cam {
     int ae_exp_id, ae_gain_id;  /* 0 = control not available (rear AV-in has none) */
     int exp_min, exp_max, exp_cur, gain_min, gain_max, gain_cur;
     int ae_frames; volatile int ae_on;
+    int sd_fd;                  /* the sensor's v4l2 subdev node when it has its own exposure control (-1 = none) */
     int sat256;                 /* saturation 8.8 */
 };
 
@@ -114,10 +115,10 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
     /* update WB gains from gray-world of THIS frame (applied next frame):
      * normalise each channel toward the overall gray average. */
     if (c->prm.wb_auto && npx>200 && sr>0 && sg>0 && sb>0){
-        long gray = (sr + sg + sb) / 3;
-        int ngr = (int)((gray<<8)/sr);
-        int ngg = (int)((gray<<8)/sg);
-        int ngb = (int)((gray<<8)/sb);
+        long long gray = ((long long)sr + sg + sb) / 3;   /* 64-bit: gray<<8 overflowed 32-bit long on ARM and pinned the gains at the minimum */
+        int ngr = (int)((gray * 256) / sr);
+        int ngg = (int)((gray * 256) / sg);
+        int ngb = (int)((gray * 256) / sb);
         if (ngr<64) ngr=64; if (ngr>2048) ngr=2048;
         if (ngg<64) ngg=64; if (ngg>2048) ngg=2048;
         if (ngb<64) ngb=64; if (ngb>2048) ngb=2048;
@@ -125,7 +126,7 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
         c->gg = (c->gg*3 + ngg) >> 2;
         c->gb = (c->gb*3 + ngb) >> 2;
     }
-    c->luma = npx>0 ? (int)(lumaSum/npx) : 0;
+    c->luma = (int)(lumaSum / ((long)ow * oh));            /* mean Y of the whole frame, 0..255 */
     /* motion: mean abs diff of grid luma vs prev */
     long md=0; int gN=GRID_W*GRID_H;
     for (int i=0;i<gN;i++){
@@ -140,19 +141,46 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
 /* one AE step (~4 Hz): aim for a mid-grey scene, exposure first, gain only when exposure is pinned.
  * Steps are multiplicative (x0.75 / x1.3) so bright daylight converges within ~2 s. */
 #define AE_TARGET 105
+#define AE_EXP_CAP 18000             /* ~one 1080p frame in lines*16: exposure is preferred up to here, gain beyond */
+/* Allwinner vin private ioctl the stock ISP library uses on the sensor subdev
+ * ("set sensor exp gain, exp_val, gain_val, r_gain, b_gain"): _IOWR('V', 0xfd, 16 bytes) = 0xc01056fd
+ * as found in the stock sdvcam binary. exp_val = lines*16, gain_val = analog gain*16. */
+#define VIDIOC_VIN_SENSOR_EXP_GAIN 0xc01056fd
+struct vin_exp_gain { int exp_val, gain_val, r_gain, b_gain; };
+static void sensor_exp_gain(struct cam *c, int exp, int gain)
+{
+    if (c->sd_fd < 0) return;
+    struct vin_exp_gain eg = { exp, gain, 0, 0 };
+    if (xioctl(c->sd_fd, VIDIOC_VIN_SENSOR_EXP_GAIN, &eg) < 0 && (c->ae_frames % 120) == 0)
+        blog("cam %s: VIN_SENSOR_EXP_GAIN failed (%d)", c->dev, errno);
+}
 static void cam_ae_step(struct cam *c, int fd)
 {
     int l = c->luma, hi = AE_TARGET + 25, lo = AE_TARGET - 25;
-    if (l <= hi && l >= lo) return;
     int ne = c->exp_cur, ng = c->gain_cur;
+    if (l <= hi && l >= lo) {
+        /* in band: trade gain for exposure time (less noise) while exposure is under one frame */
+        if (c->ae_gain_id && ng > c->gain_min && ne < AE_EXP_CAP) {
+            int ng2 = ng * 80 / 100; if (ng2 < c->gain_min) ng2 = c->gain_min;
+            int ne2 = (int)((long long)ne * ng / ng2); if (ne2 > AE_EXP_CAP) ne2 = AE_EXP_CAP;
+            sensor_exp_gain(c, ne2, ng2); c->exp_cur = ne2; c->gain_cur = ng2;
+        }
+        return;
+    }
     if (l > hi) {
         if (ne > c->exp_min) { ne = ne * (l > 220 ? 50 : 75) / 100; if (ne < c->exp_min) ne = c->exp_min; }
         else if (c->ae_gain_id && ng > c->gain_min) { ng = ng * 75 / 100; if (ng < c->gain_min) ng = c->gain_min; }
     } else {
-        if (ne < c->exp_max) { ne = ne * 130 / 100 + 1; if (ne > c->exp_max) ne = c->exp_max; }
+        if (ne < AE_EXP_CAP) { ne = ne * 130 / 100 + 1; if (ne > AE_EXP_CAP) ne = AE_EXP_CAP; }
         else if (c->ae_gain_id && ng < c->gain_max) { ng = ng * 130 / 100 + 1; if (ng > c->gain_max) ng = c->gain_max; }
+        else if (ne < c->exp_max) { ne = ne * 130 / 100 + 1; if (ne > c->exp_max) ne = c->exp_max; }
     }
-    if (ne != c->exp_cur) { struct v4l2_control cv; cv.id = c->ae_exp_id; cv.value = ne; if (xioctl(fd, VIDIOC_S_CTRL, &cv) == 0) c->exp_cur = ne; }
+    if (l > hi && ne == c->exp_cur && ne > c->exp_min) ne--;                 /* integer floor: always make progress */
+    if (ne != c->exp_cur || ng != c->gain_cur) sensor_exp_gain(c, ne, ng);
+    if (ne != c->exp_cur && c->sd_fd >= 0) { struct v4l2_control cv; cv.id = V4L2_CID_EXPOSURE; cv.value = ne; xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv); }
+    if (ng != c->gain_cur && c->sd_fd >= 0) { struct v4l2_control cv; cv.id = V4L2_CID_GAIN; cv.value = ng; xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv); }
+    if (ne != c->exp_cur) { struct v4l2_control cv; cv.id = c->ae_exp_id; cv.value = ne; if (xioctl(fd, VIDIOC_S_CTRL, &cv) == 0) c->exp_cur = ne; else if ((c->ae_frames % 60) == 0) blog("cam %s: exposure S_CTRL %d failed (%d)", c->dev, ne, errno); }
+    if ((c->ae_frames % 120) == 0) blog("cam %s: AE luma %d exp %d gain %d", c->dev, l, c->exp_cur, c->gain_cur);
     if (ng != c->gain_cur) { struct v4l2_control cv; cv.id = c->ae_gain_id; cv.value = ng; if (xioctl(fd, VIDIOC_S_CTRL, &cv) == 0) c->gain_cur = ng; }
 }
 
@@ -214,6 +242,31 @@ static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
       struct v4l2_queryctrl qa; memset(&qa, 0, sizeof qa); qa.id = V4L2_CID_EXPOSURE_AUTO;
       if (xioctl(fd, VIDIOC_QUERYCTRL, &qa) == 0) { struct v4l2_control cv; cv.id = V4L2_CID_EXPOSURE_AUTO; cv.value = V4L2_EXPOSURE_MANUAL; xioctl(fd, VIDIOC_S_CTRL, &cv); }
       c->ae_frames = 0;
+      c->sd_fd = -1;
+      for (int i = 0; i < 8 && c->sd_fd < 0 && c->ae_exp_id; i++) {
+          char sdp[32]; snprintf(sdp, sizeof sdp, "/dev/v4l-subdev%d", i);
+          int sfd = open(sdp, O_RDWR | O_CLOEXEC); if (sfd < 0) continue;
+          struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = V4L2_CID_EXPOSURE;
+          struct v4l2_control cv; cv.id = V4L2_CID_GAIN;
+          if (xioctl(sfd, VIDIOC_QUERYCTRL, &q) == 0 && q.maximum > q.minimum) {
+              int g = xioctl(sfd, VIDIOC_G_CTRL, &cv) == 0 ? cv.value : -1;
+              blog("cam %s: subdev %s has exposure [%d..%d], gain cur %d", c->dev, sdp, q.minimum, q.maximum, g);
+              c->sd_fd = sfd;
+          } else close(sfd);
+      }
+      /* the driver reports 0 for a control that was never set: seed a daylight-ish start and push it,
+       * the loop below then walks it to the scene (exposure unit on Allwinner sensors ~ lines*16) */
+      if (c->ae_exp_id) {
+          c->exp_cur = c->exp_max / 256 > 4000 ? 4000 : c->exp_max / 4; if (c->exp_cur < c->exp_min) c->exp_cur = c->exp_min;
+          struct v4l2_control cv; cv.id = c->ae_exp_id; cv.value = c->exp_cur; if (xioctl(fd, VIDIOC_S_CTRL, &cv) < 0) blog("cam %s: exposure S_CTRL failed (%d)", c->dev, errno);
+          if (c->sd_fd >= 0) { cv.id = V4L2_CID_EXPOSURE; if (xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv) < 0) blog("cam %s: subdev exposure S_CTRL failed (%d)", c->dev, errno); }
+      }
+      if (c->ae_gain_id) {
+          c->gain_cur = c->gain_min;
+          struct v4l2_control cv; cv.id = c->ae_gain_id; cv.value = c->gain_cur; if (xioctl(fd, VIDIOC_S_CTRL, &cv) < 0) blog("cam %s: gain S_CTRL failed (%d)", c->dev, errno);
+          if (c->sd_fd >= 0) { cv.id = V4L2_CID_GAIN; xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv); }
+      }
+      if (c->ae_exp_id) sensor_exp_gain(c, c->exp_cur, c->gain_cur > 0 ? c->gain_cur : 16);
       blog("cam %s: AE %s exp 0x%x [%d..%d] cur %d, gain 0x%x [%d..%d] cur %d", c->dev, c->ae_exp_id ? "on" : "unavailable",
            c->ae_exp_id, c->exp_min, c->exp_max, c->exp_cur, c->ae_gain_id, c->gain_min, c->gain_max, c->gain_cur);
     }
@@ -286,6 +339,7 @@ static void *cam_thread(void *arg)
             xioctl(fd,VIDIOC_QBUF,&buf);   /* always requeue to keep stream flowing */
         }
         xioctl(fd,VIDIOC_STREAMOFF,&type);
+        if (c->sd_fd >= 0) { close(c->sd_fd); c->sd_fd = -1; }
         for(int b=0;b<mapped;b++) munmap(map[b],maplen[b]);
         close(fd);
     }
@@ -297,7 +351,7 @@ cam_t *cam_open(const char *dev, int ow, int oh)
     struct cam *c = calloc(1,sizeof *c);
     if(!c) return NULL;
     strncpy(c->dev,dev,sizeof(c->dev)-1);
-    c->ow=ow; c->oh=oh; c->cur=-1; c->run=1; c->gr=256; c->gg=256; c->gb=256; c->sig_ok=1; c->enabled=1; c->ae_on=1; cam_params_default(&c->prm); c->prm_gen=1; c->lut_gen=0;
+    c->ow=ow; c->oh=oh; c->cur=-1; c->run=1; c->gr=256; c->gg=256; c->gb=256; c->sig_ok=1; c->enabled=1; c->ae_on=(strstr(dev,"video0")!=NULL);   /* AE: the sensor only; the rear is an AV decoder */ cam_params_default(&c->prm); c->prm_gen=1; c->lut_gen=0;
     for(int i=0;i<3;i++){ c->rgb[i]=calloc((size_t)ow*oh,4); if(!c->rgb[i]){ cam_close(c); return NULL; } }
     c->prevY = calloc(GRID_W*GRID_H,1);
     if(pthread_create(&c->th,NULL,cam_thread,c)!=0){ cam_close(c); return NULL; }

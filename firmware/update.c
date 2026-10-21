@@ -14,6 +14,7 @@
  * The key is cfg update_key in /etc/bimo.conf; while it is empty every request is refused. */
 #include "bimo.h"
 #include "update.h"
+#include "camera.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,6 +152,15 @@ static void *client_thread(void *a)
         kv(line, "n", v, sizeof v); int n = atoi(v); if (n <= 0) n = 40; if (n > blog_count()) n = blog_count();
         for (int i = n - 1; i >= 0; i--) { const char *l = blog_line(i); if (l) reply(fd, "%s", l); }
         reply(fd, "DONE %d lines", n); goto done;
+    }
+    if (!strcmp(cmd, "cam")) {                 /* camera status: is the software AE steering the sensor? */
+        extern cam_t *g_front, *g_rear;
+        cam_t *cs[2] = { g_front, g_rear }; const char *nm[2] = { "front", "rear" };
+        for (int i = 0; i < 2; i++) {
+            int e = 0, g = 0, ae = cam_get_ae(cs[i], &e, &g), r = 0, gg = 0, b = 0; cam_get_auto_gains(cs[i], &r, &gg, &b);
+            reply(fd, "CAM %s live=%d luma=%d ae=%d exp=%d gain=%d wb=%d/%d/%d", nm[i], cam_live(cs[i]), cam_luma(cs[i]), ae, e, g, r, gg, b);
+        }
+        reply(fd, "DONE cam"); goto done;
     }
     if (!strcmp(cmd, "restart")) {
         reply(fd, "DONE restarting"); blog("update: restart requested");
