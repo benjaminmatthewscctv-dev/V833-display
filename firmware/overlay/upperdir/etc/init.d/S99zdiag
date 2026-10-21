@@ -1,0 +1,40 @@
+#!/bin/sh
+# S99zdiag - BIMO boot hook: bring up the USB-C gadget as adb (FunctionFS) +
+# CDC-NCM network in ONE composite, bound once. bimo only configures usb0's
+# address afterwards, so adbd is never disturbed by a gadget re-bind at boot.
+G=/sys/kernel/config/usb_gadget/g1
+UDC=5100000.udc-controller
+(
+  /bin/sleep 8
+  [ -d /sys/kernel/config/usb_gadget ] || /bin/mount -t configfs none /sys/kernel/config 2>/dev/null
+  /bin/mkdir -p "$G" 2>/dev/null
+  echo 0x18d1 > "$G/idVendor" 2>/dev/null
+  echo 0xd002 > "$G/idProduct" 2>/dev/null
+  echo 0x0100 > "$G/bcdDevice" 2>/dev/null
+  echo 0x0200 > "$G/bcdUSB" 2>/dev/null
+  /bin/mkdir -p "$G/strings/0x409" 2>/dev/null
+  echo "Allwinner" > "$G/strings/0x409/manufacturer" 2>/dev/null
+  echo "BIMO-V833" > "$G/strings/0x409/product" 2>/dev/null
+  echo "bimo0001"  > "$G/strings/0x409/serialnumber" 2>/dev/null
+  /bin/mkdir -p "$G/functions/ffs.adb" 2>/dev/null
+  /bin/mkdir -p "$G/functions/ncm.usb0" 2>/dev/null
+  echo 02:42:b1:30:00:01 > "$G/functions/ncm.usb0/dev_addr" 2>/dev/null
+  echo 02:42:b1:30:00:02 > "$G/functions/ncm.usb0/host_addr" 2>/dev/null
+  /bin/mkdir -p "$G/configs/c.1/strings/0x409" 2>/dev/null
+  echo "adb+ncm" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null
+  echo 0x80 > "$G/configs/c.1/bmAttributes" 2>/dev/null
+  echo 500  > "$G/configs/c.1/MaxPower" 2>/dev/null
+  [ -e "$G/configs/c.1/ffs.adb" ]  || /bin/ln -s "$G/functions/ffs.adb"  "$G/configs/c.1/ffs.adb"  2>/dev/null
+  [ -e "$G/configs/c.1/ncm.usb0" ] || /bin/ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/ncm.usb0" 2>/dev/null
+  /bin/mkdir -p /dev/usb-ffs/adb 2>/dev/null
+  /bin/mount -t functionfs adb /dev/usb-ffs/adb 2>/dev/null
+  /bin/adbd &
+  /bin/sleep 4
+  echo "$UDC" > "$G/UDC" 2>/dev/null
+  i=0
+  while [ $i -lt 10 ] && [ -z "$(/bin/cat $G/UDC 2>/dev/null)" ]; do   # retry until bound (adbd descriptors)
+    /bin/sleep 2; echo "$UDC" > "$G/UDC" 2>/dev/null; i=$((i+1))
+  done
+  echo "S99zdiag: gadget bound [$(/bin/cat $G/UDC 2>/dev/null)] after $i retries" > /tmp/gadget_state 2>/dev/null
+) &
+exit 0

@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# deckctl - cyberdeck controller, runs on the Pi 5 "deckhub".
+# Flash / monitor / control the Arduino boards (GIGA R1 + UNO Q) over USB.
+# The Pi is on Tailscale, so this is driveable remotely:
+#   ssh techup-dev0@deckhub deckctl <cmd>        (or @100.100.233.56)
+set -uo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+SKDIR="${DECK_SKDIR:-$HOME/deck/sketches}"
+CLI="arduino-cli"
+
+# device registry ---------------------------------------------------------
+declare -A FQBN=(  [giga]="arduino:mbed_giga:giga"  [unoq]="arduino:zephyr:unoq" )
+declare -A BAUD=(  [giga]="115200"                  [unoq]="115200" )
+declare -A MATCH=( [giga]="Arduino Giga"            [unoq]="Arduino UNO Q" )
+declare -A SKETCH=([giga]="giga_maker_deck"         [unoq]="" )
+
+c_cyan=$'\e[36m'; c_grn=$'\e[32m'; c_yel=$'\e[33m'; c_red=$'\e[31m'; c_dim=$'\e[2m'; c_off=$'\e[0m'
+
+die(){ echo "${c_red}error:${c_off} $*" >&2; exit 1; }
+need(){ command -v "$1" >/dev/null 2>&1 || die "missing tool: $1"; }
+
+# resolve a device key to its current serial port (ports can renumber) ----
+port_for(){
+  local m="${MATCH[$1]:-}"
+  [ -n "$m" ] || return 1
+  "$CLI" board list 2>/dev/null | awk -v m="$m" 'index($0,m) && $1 ~ /^\/dev\// {print $1; exit}'
+}
+
+cmd_list(){
+  echo "${c_cyan}== cyberdeck devices ==${c_off}"
+  "$CLI" board list 2>/dev/null
+  echo
+  echo "${c_cyan}== roles ==${c_off}"
+  for k in giga unoq; do
+    local p; p="$(port_for "$k")"
+    if [ -n "$p" ]; then printf "  %-5s ${c_grn}connected${c_off}  %-14s  %s\n" "$k" "$p" "${FQBN[$k]}"
+    else                 printf "  %-5s ${c_yel}absent${c_off}     %s\n" "$k" "${FQBN[$k]}"; fi
+  done
+  echo
+  echo "${c_cyan}== cores ==${c_off}"; "$CLI" core list 2>/dev/null | sed 's/^/  /'
+}
+
+cmd_libs(){
+  echo "installing GIGA display libraries..."
+  "$CLI" lib install "Arduino_GigaDisplay_GFX" "Arduino_GigaDisplayTouch" "Adafruit GFX Library"
+}
+
+cmd_flash(){
+  local k="${1:-}"; local sk="${2:-${SKETCH[$k]:-}}"
+  [ -n "$k" ] && [ -n "${FQBN[$k]:-}" ] || die "usage: deckctl flash <giga|unoq> [sketch]"
+  [ -n "$sk" ] || die "no default sketch for '$k' - pass one: deckctl flash $k <name>"
+  local p; p="$(port_for "$k")"; [ -n "$p" ] || die "$k not connected"
+  local dir="$SKDIR/$sk"; [ -d "$dir" ] || die "sketch not found: $dir"
+  echo "${c_cyan}flashing${c_off} $k ($p) <- $sk  [${FQBN[$k]}]"
+  "$CLI" compile -b "${FQBN[$k]}" -p "$p" -u "$dir" || die "flash failed"
+  echo "${c_grn}done.${c_off}"
+}
+
+cmd_build(){   # compile only, no upload
+  local k="${1:-}"; local sk="${2:-${SKETCH[$k]:-}}"
+  [ -n "${FQBN[$k]:-}" ] || die "usage: deckctl build <giga|unoq> [sketch]"
+  "$CLI" compile -b "${FQBN[$k]}" "$SKDIR/$sk"
+}
+
+cmd_mon(){
+  local k="${1:-}"; local secs="${2:-0}"
+  local p; p="$(port_for "$k")"; [ -n "$p" ] || die "$k not connected"
+  local b="${BAUD[$k]}"
+  if [ "$secs" -gt 0 ] 2>/dev/null; then
+    echo "${c_dim}reading $k ($p @ $b) for ${secs}s...${c_off}"
+    stty -F "$p" "$b" raw -echo 2>/dev/null
+    timeout "$secs" cat "$p"
+  else
+    exec "$CLI" monitor -p "$p" -c baudrate="$b"
+  fi
+}
+
+cmd_send(){
+  local k="${1:-}"; shift || true; local msg="$*"
+  local p; p="$(port_for "$k")"; [ -n "$p" ] || die "$k not connected"
+  stty -F "$p" "${BAUD[$k]}" raw -echo 2>/dev/null
+  printf '%s\n' "$msg" > "$p"
+  echo "sent to $k: $msg"
+}
+
+cmd_reset(){   # 1200bps touch resets a GIGA/mbed board into bootloader
+  local k="${1:-}"; local p; p="$(port_for "$k")"; [ -n "$p" ] || die "$k not connected"
+  stty -F "$p" 1200 2>/dev/null; sleep 1; echo "pulsed $k reset"
+}
+
+usage(){ cat <<EOF
+${c_cyan}deckctl${c_off} - cyberdeck controller (Pi 5 deckhub)
+  deckctl list                 inventory: boards, roles, cores
+  deckctl flash <dev> [sketch] compile + upload (default sketch per dev)
+  deckctl build <dev> [sketch] compile only
+  deckctl mon   <dev> [secs]   serial monitor (live, or read N seconds)
+  deckctl send  <dev> <text>   send a line to the board
+  deckctl reset <dev>          1200bps-touch reset
+  deckctl libs                 install GIGA display libraries
+dev = giga | unoq
+EOF
+}
+
+need "$CLI"
+case "${1:-}" in
+  list|ls|status) cmd_list ;;
+  flash|upload)   shift; cmd_flash "$@" ;;
+  build)          shift; cmd_build "$@" ;;
+  mon|monitor)    shift; cmd_mon "$@" ;;
+  send)           shift; cmd_send "$@" ;;
+  reset)          shift; cmd_reset "$@" ;;
+  libs)           cmd_libs ;;
+  ""|help|-h)     usage ;;
+  *) die "unknown command: $1 (try: deckctl help)" ;;
+esac

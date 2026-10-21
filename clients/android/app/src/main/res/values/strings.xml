@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BIMO Mirror</string>
+    <string name="touch_service_desc">Lets the BIMO display tap and swipe this phone while mirroring (gestures only, nothing is read).</string>
+</resources>

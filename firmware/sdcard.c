@@ -1,0 +1,149 @@
+/* sdcard.c - see sdcard.h */
+#include "sdcard.h"
+#include "bimo.h"
+#include "sysmon.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <time.h>
+#include <dirent.h>
+
+static sd_status_t st;
+static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+static FILE *logf = NULL;
+static int log_lines = 0;
+static unsigned boot_id = 0;
+
+static int dev_present(void) { return file_exists("/dev/mmcblk0"); }
+
+static void refresh_space(void)
+{
+    struct statfs f;
+    if (statfs(SD_MNT, &f) == 0 && f.f_blocks) {
+        st.total_mb = (unsigned)((unsigned long long)f.f_blocks * f.f_bsize / (1024 * 1024));
+        st.free_mb  = (unsigned)((unsigned long long)f.f_bavail * f.f_bsize / (1024 * 1024));
+    }
+}
+
+static int try_mount(void)
+{
+    mkdir(SD_MNT, 0755);
+    const char *devs[] = { "/dev/mmcblk0p1", "/dev/mmcblk0" };
+    const char *types[] = { "vfat", "exfat" };
+    for (int d = 0; d < 2; d++) {
+        if (!file_exists(devs[d])) continue;
+        for (int t = 0; t < 2; t++) {
+            const char *opts = t == 0 ? "fmask=0000,dmask=0000,errors=remount-ro" : "";
+            if (mount(devs[d], SD_MNT, types[t], MS_NOATIME, opts) == 0) {
+                strncpy(st.fstype, types[t], 7);
+                blog("sd: mounted %s (%s) at %s", devs[d], types[t], SD_MNT);
+                return 0;
+            }
+        }
+    }
+    snprintf(st.last_error, sizeof st.last_error, "mount failed (%d)", errno);
+    blog("sd: %s", st.last_error);
+    return -1;
+}
+
+static void open_log(void)
+{
+    mkdir(SD_DIR, 0755); mkdir(SD_DIR "/logs", 0755); mkdir(SD_DIR "/snapshots", 0755); mkdir(SD_DIR "/backup", 0755);
+    /* boot counter kept on the card so log files sort */
+    FILE *c = fopen(SD_DIR "/logs/boot_count", "r+");
+    if (!c) c = fopen(SD_DIR "/logs/boot_count", "w+");
+    if (c) { if (fscanf(c, "%u", &boot_id) != 1) boot_id = 0; boot_id++; rewind(c); fprintf(c, "%u\n", boot_id); fclose(c); }
+    char p[96]; snprintf(p, sizeof p, SD_DIR "/logs/bimo_%04u.log", boot_id);
+    logf = fopen(p, "a");
+    if (logf) {
+        time_t now = time(NULL); char ts[40]; strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", localtime(&now));
+        fprintf(logf, "==== BIMO Command OS %s boot %u  %s ====\n", BIMO_VERSION, boot_id, ts);
+        /* replay what is already in the ring so the file has the boot sequence */
+        for (int i = blog_count() - 1; i >= 0; i--) fprintf(logf, "%s\n", blog_line(i));
+        fflush(logf);
+        blog("sd: logging to %s", p);
+    }
+    /* prune: keep the newest 30 log files (names sort by boot number) */
+    DIR *d = opendir(SD_DIR "/logs");
+    if (d) {
+        char names[200][32]; int n = 0; struct dirent *e;
+        while ((e = readdir(d)) && n < 200) if (!strncmp(e->d_name, "bimo_", 5) && strstr(e->d_name, ".log")) { strncpy(names[n], e->d_name, 31); names[n][31] = 0; n++; }
+        closedir(d);
+        for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (strcmp(names[i], names[j]) > 0) { char t[32]; memcpy(t, names[i], 32); memcpy(names[i], names[j], 32); memcpy(names[j], t, 32); }
+        for (int i = 0; i + 30 < n; i++) { char pth[96]; snprintf(pth, sizeof pth, SD_DIR "/logs/%s", names[i]); unlink(pth); }
+    }
+}
+
+void sd_init(void)
+{
+    memset(&st, 0, sizeof st);
+    st.present = dev_present();
+    if (!st.present) { blog("sd: no card"); return; }
+    if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); sd_backup_config(); }
+}
+
+void sd_poll(void)
+{
+    pthread_mutex_lock(&mx);
+    int present = dev_present();
+    if (st.mounted && !present) {
+        blog("sd: card removed");
+        if (logf) { fclose(logf); logf = NULL; }
+        umount2(SD_MNT, MNT_DETACH);
+        st.mounted = 0; st.total_mb = st.free_mb = 0;
+    } else if (!st.mounted && present) {
+        if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); sd_backup_config(); }
+    } else if (st.mounted) {
+        static int tick = 0; if (++tick % 10 == 0) refresh_space();
+        if (logf && log_lines) { fflush(logf); log_lines = 0; }
+    }
+    st.present = present;
+    pthread_mutex_unlock(&mx);
+}
+
+void sd_status(sd_status_t *out) { pthread_mutex_lock(&mx); *out = st; pthread_mutex_unlock(&mx); }
+
+void sd_log_line(const char *line)
+{
+    if (!logf) return;
+    if (pthread_mutex_trylock(&mx) != 0) return;     /* never block the logger */
+    if (logf) { fputs(line, logf); fputc('\n', logf); log_lines++; }
+    pthread_mutex_unlock(&mx);
+}
+
+const char *sd_snapshot(const uint32_t *xrgb, int w, int h, const char *tag, char *out, int n)
+{
+    if (!st.mounted || !xrgb) return NULL;
+    time_t now = time(NULL); char ts[32]; strftime(ts, sizeof ts, "%Y%m%d_%H%M%S", localtime(&now));
+    snprintf(out, (size_t)n, SD_DIR "/snapshots/%s_%s_%u.bmp", tag, ts, ++st.snapshots);
+    FILE *f = fopen(out, "wb");
+    if (!f) { snprintf(st.last_error, sizeof st.last_error, "snapshot write failed"); return NULL; }
+    /* 24-bit BMP, bottom-up rows, 4-byte aligned */
+    int stride = (w * 3 + 3) & ~3; unsigned size = 54 + (unsigned)stride * h;
+    unsigned char hdr[54] = { 'B','M', size, size >> 8, size >> 16, size >> 24, 0,0,0,0, 54,0,0,0, 40,0,0,0,
+        w, w >> 8, w >> 16, w >> 24, h, h >> 8, h >> 16, h >> 24, 1,0, 24,0, 0,0,0,0 };
+    unsigned isz = (unsigned)stride * h; hdr[34] = isz; hdr[35] = isz >> 8; hdr[36] = isz >> 16; hdr[37] = isz >> 24;
+    fwrite(hdr, 1, 54, f);
+    unsigned char *row = malloc((size_t)stride); memset(row, 0, (size_t)stride);
+    for (int y = h - 1; y >= 0; y--) {
+        const uint32_t *s = xrgb + (size_t)y * w;
+        for (int x = 0; x < w; x++) { row[x*3] = s[x] & 0xff; row[x*3+1] = (s[x] >> 8) & 0xff; row[x*3+2] = (s[x] >> 16) & 0xff; }
+        fwrite(row, 1, (size_t)stride, f);
+    }
+    free(row); fclose(f);
+    blog("sd: snapshot %s (%dx%d)", out, w, h);
+    return out;
+}
+
+void sd_backup_config(void)
+{
+    if (!st.mounted) return;
+    run_cmd("cp -f /etc/bimo.conf " SD_DIR "/backup/bimo.conf 2>/dev/null; cp -f /etc/gt911_config.bin " SD_DIR "/backup/gt911_config.bin 2>/dev/null; true");
+}

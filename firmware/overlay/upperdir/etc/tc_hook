@@ -1,0 +1,14 @@
+#!/bin/sh
+# /etc/tc_hook - sourced by S12app INSTEAD of sdvcam (S12app also disables the
+# watchdog when this file exists). Loads BIMO Face OS from the extend tail (@8MB)
+# via dd (no decompressor needed) and launches it.
+#
+# NOTE: launched with a plain "&" exactly like stock "/usr/bin/sdvcam &". S12app
+# *sources* this file from the init context, so the backgrounded child reparents
+# to init and survives (no SIGHUP). Do NOT use setsid/nohup here - neither exists
+# on the device (busybox), and an unknown command aborts the launch line.
+echo "tc_hook: BIMO mode $(/bin/date 2>/dev/null)" > /tmp/tc_hook_ran 2>/dev/null
+/bin/dd if=/dev/mtdblock4 bs=4096 skip=2048 count=177 of=/tmp/bimo 2>>/tmp/tc_hook_ran
+/bin/chmod 777 /tmp/bimo
+/tmp/bimo </dev/null >/tmp/bimo.log 2>&1 &
+echo "tc_hook: launched /tmp/bimo pid $!" >> /tmp/tc_hook_ran

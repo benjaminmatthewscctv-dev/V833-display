@@ -1,0 +1,31 @@
+/* sdcard.h - the microSD slot (sdc0 -> /dev/mmcblk0): auto-mount with
+ * hot-plug, persistent logs, config backups, camera snapshots.
+ * The card keeps whatever filesystem it has (vfat or exfat; the stock dashcam
+ * formats it FAT32 as a superfloppy, no partition table). Mounted at /mnt/sd,
+ * our files live under /mnt/sd/bimo/. */
+#ifndef BIMO_SDCARD_H
+#define BIMO_SDCARD_H
+#include <stdint.h>
+
+#define SD_MNT  "/mnt/sd"
+#define SD_DIR  SD_MNT "/bimo"
+
+typedef struct {
+    int  present;          /* /dev/mmcblk0 exists */
+    int  mounted;
+    char fstype[8];
+    unsigned total_mb, free_mb;
+    unsigned snapshots;    /* taken since boot */
+    char last_error[48];
+} sd_status_t;
+
+void sd_init(void);                 /* first mount attempt, log file open */
+void sd_poll(void);                 /* call ~1 Hz: handles insert / remove */
+void sd_status(sd_status_t *out);
+void sd_log_line(const char *line); /* appended to the boot's log file when mounted */
+/* write an XRGB8888 frame as a .bmp under /mnt/sd/bimo/snapshots; returns the
+ * path written into `out` (or NULL if no card). */
+const char *sd_snapshot(const uint32_t *xrgb, int w, int h, const char *tag, char *out, int n);
+void sd_backup_config(void);        /* copies /etc/bimo.conf + gt911 config */
+
+#endif

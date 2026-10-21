@@ -1,0 +1,302 @@
+/* camera.c - see camera.h */
+#include "camera.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <linux/videodev2.h>
+#include "bimo.h"
+
+#define NBUF 4
+
+struct cam {
+    char dev[48];
+    int ow, oh;                 /* output size */
+    uint32_t *rgb[3];           /* triple buffer XRGB8888 */
+    volatile int cur;           /* index of latest ready buffer, -1 none */
+    volatile uint32_t seq;
+    pthread_t th;
+    volatile int run;
+    /* vision */
+    volatile int luma, motion, live;
+    volatile int luma_ok;       /* luma Schmitt-triggered (anti-flicker) */
+    volatile int sig_ok;        /* V4L2 input not reporting NO_SIGNAL */
+    volatile uint32_t last_ms;
+    uint8_t *prevY;             /* GRID_W*GRID_H downsampled luma */
+    /* white balance gains (8.8 fixed), seeded neutral */
+    int gr, gg, gb;
+    volatile int enabled;       /* 0 = keep streaming but skip conversion */
+    volatile int dump_req;      /* 1 = write next raw frame to /tmp/<name>.raw */
+    cam_params_t prm; volatile int prm_gen, lut_gen;
+    uint8_t ylut[256];          /* contrast/brightness LUT on Y */
+    int sat256;                 /* saturation 8.8 */
+};
+
+#define GRID_W 48
+#define GRID_H 27
+
+static uint32_t now_ms(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint32_t)(t.tv_sec*1000u + t.tv_nsec/1000000u); }
+static int xioctl(int fd,int req,void*arg){ int r; do{ r=ioctl(fd,req,arg);}while(r==-1&&errno==EINTR); return r; }
+static inline int clamp8(int v){ return v<0?0:(v>255?255:v); }
+
+/* Decode NV12 (Y plane then interleaved UV), downscale to ow x oh, auto-WB,
+ * write XRGB8888 into dst. Also compute luma + motion vs prevY grid. */
+static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int padH,
+                         uint32_t *dst)
+{
+    const uint8_t *Y  = buf;
+    const uint8_t *UV = buf + w * padH;      /* chroma starts after padded Y */
+    int ow = c->ow, oh = c->oh;
+    /* crop a few border px (ISP dummy region) */
+    const int inset = 8;
+    int vw = w - 2*inset, vh = h - 2*inset;
+    if (vw < 16) { vw = w; }
+    if (vh < 16) { vh = h; }
+    if (c->lut_gen != c->prm_gen) {
+        c->lut_gen = c->prm_gen;
+        for (int i = 0; i < 256; i++) {
+            int v = ((i - 16) * c->prm.contrast) / 100 + (c->prm.bright * 220) / 100;
+            c->ylut[i] = (uint8_t)(v < 0 ? 0 : v > 219 ? 219 : v);       /* keep in 0..219 (BT.601 range) */
+        }
+        c->sat256 = c->prm.sat * 256 / 100;
+    }
+    const int flip_h = c->prm.flip_h, flip_v = c->prm.flip_v, sat256 = c->sat256;
+    const uint8_t *ylut = c->ylut;
+    int gr, gg, gb;
+    if (c->prm.wb_auto) { gr = c->gr; gg = c->gg; gb = c->gb; }
+    else { gr = c->prm.gain_r * 256 / 100; gg = c->prm.gain_g * 256 / 100; gb = c->prm.gain_b * 256 / 100; }
+    long sr=0, sg=0, sb=0; int npx=0;
+    int gi = 0; int gacc[GRID_W*GRID_H]; int gcnt[GRID_W*GRID_H];
+    memset(gacc,0,sizeof gacc); memset(gcnt,0,sizeof gcnt);
+    long lumaSum=0;
+
+    for (int oy=0; oy<oh; oy++){
+        int sy = inset + (oy*vh)/oh; if (flip_v) sy = h - 1 - sy;
+        int cy = sy>>1;
+        uint32_t *drow = dst + (size_t)oy*ow;
+        int gy = (oy*GRID_H)/oh;
+        for (int ox=0; ox<ow; ox++){
+            int sx = inset + (ox*vw)/ow; if (flip_h) sx = w - 1 - sx;
+            int yv = Y[(size_t)sy*w + sx];
+            int cx = sx & ~1;
+            int U = ((UV[(size_t)cy*w + cx] - 128) * sat256) >> 8;
+            int V = ((UV[(size_t)cy*w + cx + 1] - 128) * sat256) >> 8;
+            int Cc = ylut[yv];
+            int r = (298*Cc + 409*V + 128) >> 8;
+            int g = (298*Cc - 100*U - 208*V + 128) >> 8;
+            int b = (298*Cc + 516*U + 128) >> 8;
+            r = clamp8(r); g = clamp8(g); b = clamp8(b);
+            if (yv > 40 && yv < 215) { sr += r; sg += g; sb += b; npx++; }   /* mid-tones only for AWB */
+            /* apply 3-channel gray-world WB gains */
+            int rr = clamp8((r*gr)>>8);
+            int ggc = clamp8((g*gg)>>8);
+            int bb = clamp8((b*gb)>>8);
+            drow[ox] = 0xff000000u | (rr<<16) | (ggc<<8) | bb;
+            lumaSum += yv;
+            int gx = (ox*GRID_W)/ow;
+            gacc[gy*GRID_W+gx] += yv; gcnt[gy*GRID_W+gx]++;
+        }
+    }
+    (void)gi;
+    /* update WB gains from gray-world of THIS frame (applied next frame):
+     * normalise each channel toward the overall gray average. */
+    if (c->prm.wb_auto && npx>200 && sr>0 && sg>0 && sb>0){
+        long gray = (sr + sg + sb) / 3;
+        int ngr = (int)((gray<<8)/sr);
+        int ngg = (int)((gray<<8)/sg);
+        int ngb = (int)((gray<<8)/sb);
+        if (ngr<64) ngr=64; if (ngr>2048) ngr=2048;
+        if (ngg<64) ngg=64; if (ngg>2048) ngg=2048;
+        if (ngb<64) ngb=64; if (ngb>2048) ngb=2048;
+        c->gr = (c->gr*3 + ngr) >> 2;
+        c->gg = (c->gg*3 + ngg) >> 2;
+        c->gb = (c->gb*3 + ngb) >> 2;
+    }
+    c->luma = npx>0 ? (int)(lumaSum/npx) : 0;
+    /* motion: mean abs diff of grid luma vs prev */
+    long md=0; int gN=GRID_W*GRID_H;
+    for (int i=0;i<gN;i++){
+        int v = gcnt[i]? gacc[i]/gcnt[i] : 0;
+        int d = v - c->prevY[i]; if(d<0) d=-d;
+        md += d; c->prevY[i] = (uint8_t)v;
+    }
+    int m = (int)(md/gN);           /* avg per-cell delta 0..255 */
+    c->motion = m>100?100:m;
+}
+
+static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
+{
+    int inp=0; (void)xioctl(fd,VIDIOC_S_INPUT,&inp);
+    struct v4l2_format f; memset(&f,0,sizeof f);
+    f.type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    (void)xioctl(fd,VIDIOC_G_FMT,&f);
+    /* try a list of sizes; first that S_FMTs wins */
+    int sizes[][2] = { {1920,1080},{1280,720},{1280,800},{720,576},{720,480},{640,480},{0,0} };
+    int ok=0, w=0,h=0;
+    for (int i=0; sizes[i][0]; i++){
+        memset(&f,0,sizeof f); f.type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        f.fmt.pix_mp.width=sizes[i][0]; f.fmt.pix_mp.height=sizes[i][1];
+        f.fmt.pix_mp.pixelformat=V4L2_PIX_FMT_NV12; f.fmt.pix_mp.field=V4L2_FIELD_NONE;
+        f.fmt.pix_mp.num_planes=1;
+        if (xioctl(fd,VIDIOC_S_FMT,&f)==0){ ok=1; w=f.fmt.pix_mp.width; h=f.fmt.pix_mp.height; break; }
+    }
+    if(!ok) return -1;
+    uint32_t sizeimage = f.fmt.pix_mp.plane_fmt[0].sizeimage;
+    if(!sizeimage) sizeimage = w*h*3/2;
+    int padH = (int)((sizeimage*2/3)/w);
+    if(padH < h) padH = h;
+    {
+        uint32_t pf = f.fmt.pix_mp.pixelformat;
+        blog("cam %s: fmt %c%c%c%c %dx%d planes=%d bpl=%u sizeimage=%u padH=%d field=%d cs=%d",
+             c->dev, pf & 0xff, (pf >> 8) & 0xff, (pf >> 16) & 0xff, (pf >> 24) & 0xff, w, h,
+             f.fmt.pix_mp.num_planes, f.fmt.pix_mp.plane_fmt[0].bytesperline, sizeimage, padH,
+             f.fmt.pix_mp.field, f.fmt.pix_mp.colorspace);
+        struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = V4L2_CTRL_FLAG_NEXT_CTRL; int nctl = 0;
+        while (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 && nctl < 40) {
+            if (!(q.flags & V4L2_CTRL_FLAG_DISABLED)) {
+                struct v4l2_control cv; cv.id = q.id; int have = xioctl(fd, VIDIOC_G_CTRL, &cv) == 0;
+                blog("cam %s: ctrl 0x%08x '%s' [%d..%d] step %d def %d cur %d", c->dev, q.id, q.name, q.minimum, q.maximum, q.step, q.default_value, have ? cv.value : -1);
+            }
+            q.id |= V4L2_CTRL_FLAG_NEXT_CTRL; nctl++;
+        }
+        if (!nctl) blog("cam %s: no V4L2 controls", c->dev);
+    }
+    *pw=w; *ph=h; *ppadH=padH;
+    return 0;
+}
+
+#include <sys/resource.h>
+#include <sys/syscall.h>
+static void *cam_thread(void *arg)
+{
+    struct cam *c = arg;
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 8);   /* conversion yields to the UI thread */
+    while (c->run){
+        int fd = open(c->dev, O_RDWR | O_CLOEXEC);
+        if (fd<0){ usleep(300000); continue; }
+        int w,h,padH;
+        if (setup_stream(c,fd,&w,&h,&padH)<0){ close(fd); usleep(300000); continue; }
+
+        struct v4l2_requestbuffers rb; memset(&rb,0,sizeof rb);
+        rb.count=NBUF; rb.type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE; rb.memory=V4L2_MEMORY_MMAP;
+        if (xioctl(fd,VIDIOC_REQBUFS,&rb)<0){ close(fd); usleep(300000); continue; }
+        void *map[NBUF]; uint32_t maplen[NBUF]; int mapped=0;
+        for (unsigned b=0;b<rb.count;b++){
+            struct v4l2_buffer buf; struct v4l2_plane pl; memset(&buf,0,sizeof buf); memset(&pl,0,sizeof pl);
+            buf.type=rb.type; buf.memory=V4L2_MEMORY_MMAP; buf.index=b; buf.length=1; buf.m.planes=&pl;
+            if (xioctl(fd,VIDIOC_QUERYBUF,&buf)<0) break;
+            maplen[b]=pl.length;
+            map[b]=mmap(0,pl.length,PROT_READ|PROT_WRITE,MAP_SHARED,fd,pl.m.mem_offset);
+            if (map[b]==MAP_FAILED) break;
+            mapped++;
+            xioctl(fd,VIDIOC_QBUF,&buf);
+        }
+        int type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        if (mapped!=(int)rb.count || xioctl(fd,VIDIOC_STREAMON,&type)<0){
+            for(int b=0;b<mapped;b++) munmap(map[b],maplen[b]);
+            close(fd); usleep(300000); continue;
+        }
+
+        uint32_t last_conv = 0, last_sig = 0;
+        const uint32_t MIN_INTERVAL = 80;   /* ~12fps cap: drop extra frames cheaply */
+        while (c->run){
+            struct v4l2_buffer buf; struct v4l2_plane pl; memset(&buf,0,sizeof buf); memset(&pl,0,sizeof pl);
+            buf.type=type; buf.memory=V4L2_MEMORY_MMAP; buf.length=1; buf.m.planes=&pl;
+            if (xioctl(fd,VIDIOC_DQBUF,&buf)<0){ if(errno==EINVAL||errno==ENODEV) break; usleep(10000); continue; }
+            uint32_t t = now_ms();
+            if (t - last_sig >= 500) {       /* poll analog signal-lock status */
+                last_sig = t;
+                struct v4l2_input vi; memset(&vi,0,sizeof vi); vi.index = 0;
+                if (xioctl(fd, VIDIOC_ENUMINPUT, &vi) == 0)
+                    c->sig_ok = (vi.status & V4L2_IN_ST_NO_SIGNAL) ? 0 : 1;
+                else c->sig_ok = 1;
+            }
+            if (c->dump_req) {
+                c->dump_req = 0;
+                char pth[64]; snprintf(pth, sizeof pth, "/tmp/cam%c.raw", c->dev[strlen(c->dev)-1]);
+                FILE *df = fopen(pth, "wb");
+                if (df) { fwrite(map[buf.index], 1, maplen[buf.index], df); fclose(df); blog("cam %s: raw frame -> %s (%u bytes, used %u)", c->dev, pth, maplen[buf.index], pl.bytesused); }
+            }
+            if (c->enabled && t - last_conv >= MIN_INTERVAL) {
+                last_conv = t;
+                int back = (c->cur+1)%3; if(back==c->cur) back=(back+1)%3;
+                convert_nv12(c, map[buf.index], w, h, padH, c->rgb[back]);
+                c->cur = back; c->seq++;
+                c->last_ms = t; c->live = 1;
+                /* luma Schmitt trigger: need >18 to arm, <10 to drop (anti-flicker) */
+                if (c->luma > 18) c->luma_ok = 1; else if (c->luma < 10) c->luma_ok = 0;
+            }
+            xioctl(fd,VIDIOC_QBUF,&buf);   /* always requeue to keep stream flowing */
+        }
+        xioctl(fd,VIDIOC_STREAMOFF,&type);
+        for(int b=0;b<mapped;b++) munmap(map[b],maplen[b]);
+        close(fd);
+    }
+    return NULL;
+}
+
+cam_t *cam_open(const char *dev, int ow, int oh)
+{
+    struct cam *c = calloc(1,sizeof *c);
+    if(!c) return NULL;
+    strncpy(c->dev,dev,sizeof(c->dev)-1);
+    c->ow=ow; c->oh=oh; c->cur=-1; c->run=1; c->gr=256; c->gg=256; c->gb=256; c->sig_ok=1; c->enabled=1; cam_params_default(&c->prm); c->prm_gen=1; c->lut_gen=0;
+    for(int i=0;i<3;i++){ c->rgb[i]=calloc((size_t)ow*oh,4); if(!c->rgb[i]){ cam_close(c); return NULL; } }
+    c->prevY = calloc(GRID_W*GRID_H,1);
+    if(pthread_create(&c->th,NULL,cam_thread,c)!=0){ cam_close(c); return NULL; }
+    return c;
+}
+
+void cam_close(cam_t *c)
+{
+    if(!c) return;
+    if(c->run){ c->run=0; pthread_join(c->th,NULL); }
+    for(int i=0;i<3;i++) free(c->rgb[i]);
+    free(c->prevY);
+    free(c);
+}
+
+uint32_t *cam_frame(cam_t *c, uint32_t *seq)
+{
+    if(!c || c->cur<0) return NULL;
+    if(seq) *seq = c->seq;
+    return c->rgb[c->cur];
+}
+void cam_size(cam_t *c,int*ow,int*oh){ if(ow)*ow=c->ow; if(oh)*oh=c->oh; }
+int cam_luma(cam_t *c){ return c?c->luma:0; }
+int cam_motion(cam_t *c){ return c?c->motion:0; }
+int cam_signal(cam_t *c){ return c?c->sig_ok:0; }
+uint32_t cam_seq(cam_t *c){ return c?c->seq:0; }
+int cam_live(cam_t *c){
+    if(!c) return 0;
+    if(!c->live) return 0;
+    return (now_ms()-c->last_ms) < 2500 ? 1 : 0;   /* widened: tolerate brief stalls */
+}
+int cam_luma_ok(cam_t *c){ return c ? c->luma_ok : 0; }
+void cam_set_enabled(cam_t *c, int on){ if(c) c->enabled = on; }
+int  cam_enabled(cam_t *c){ return c ? c->enabled : 0; }
+void cam_request_dump(cam_t *c){ if(c) c->dump_req = 1; }
+void cam_params_default(cam_params_t *p)
+{
+    memset(p, 0, sizeof *p); p->wb_auto = 1; p->gain_r = p->gain_g = p->gain_b = 100; p->bright = 0; p->contrast = 100; p->sat = 100;
+}
+void cam_set_params(cam_t *c, const cam_params_t *p)
+{
+    if (!c || !p) return;
+    c->prm = *p;
+    if (c->prm.contrast < 50) c->prm.contrast = 50; if (c->prm.contrast > 200) c->prm.contrast = 200;
+    if (c->prm.sat < 0) c->prm.sat = 0; if (c->prm.sat > 200) c->prm.sat = 200;
+    c->prm_gen++;
+}
+void cam_get_auto_gains(cam_t *c, int *r, int *g, int *b)
+{
+    if (!c) return;
+    if (r) *r = c->gr * 100 / 256; if (g) *g = c->gg * 100 / 256; if (b) *b = c->gb * 100 / 256;
+}

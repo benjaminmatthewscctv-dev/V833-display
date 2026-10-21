@@ -1,0 +1,509 @@
+/*
+ * BIMO Command OS  -  V833 display firmware (LVGL v9)
+ * ----------------------------------------------------------------------
+ * main.c owns the hardware pipeline and boot:
+ *   - disp2 layer on ION buffers, G2D hardware 90-degree rotate (landscape
+ *     1600x720 UI -> portrait 720x1600 MIPI panel), software fallback
+ *   - GT911 touch read directly over /dev/i2c-3 (kernel driver reports 0,0)
+ *   - camera engines, audio, network, mirror and hub services
+ *   - main loop: LVGL timers + frame flip when dirty
+ * The UI itself lives in ui.c + view_*.c.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <time.h>
+#include <string.h>
+#include <stdint.h>
+#include <errno.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <pthread.h>
+#include "ui_internal.h"
+
+cam_t *g_front, *g_rear;
+volatile int g_dirty = 1;
+static volatile int g_dump = 0;
+static void on_sigusr1(int s) { (void)s; g_dump = 1; }
+
+/* crash handler: raw return addresses to /tmp/bimo_crash.txt; resolve on the
+ * host with  arm-none-linux-gnueabihf-addr2line -e firmware/bimo.dbg -f -i <addr> */
+#include <execinfo.h>
+#include <ucontext.h>
+static void on_crash(int sig, siginfo_t *si, void *ctx)
+{
+    ucontext_t *uc = (ucontext_t *)ctx;
+    int fd = open("/tmp/bimo_crash.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    char line[160];
+    int l = snprintf(line, sizeof line, "signal %d addr=%p\npc 0x%lx\nlr 0x%lx\nsp 0x%lx\nfp 0x%lx\n", sig,
+                     si ? si->si_addr : NULL, (unsigned long)uc->uc_mcontext.arm_pc, (unsigned long)uc->uc_mcontext.arm_lr,
+                     (unsigned long)uc->uc_mcontext.arm_sp, (unsigned long)uc->uc_mcontext.arm_fp);
+    if (fd >= 0) write(fd, line, (size_t)l);
+    write(2, line, (size_t)l);
+    /* crude stack scan: print every word on the stack that looks like a text address */
+    unsigned long *sp = (unsigned long *)uc->uc_mcontext.arm_sp;
+    extern char __executable_start, etext;
+    for (int i = 0; i < 2000; i++) {
+        unsigned long v = sp[i];
+        if (v >= (unsigned long)&__executable_start && v < (unsigned long)&etext) {
+            l = snprintf(line, sizeof line, "0x%lx\n", v);
+            if (fd >= 0) write(fd, line, (size_t)l);
+        }
+    }
+    if (fd >= 0) close(fd);
+    signal(sig, SIG_DFL); raise(sig);
+}
+static void install_crash_handler(void)
+{
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_crash; sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL); sigaction(SIGILL, &sa, NULL);
+}
+void ui_screenshot_request(void) { g_dump = 1; }
+
+/* ---------- PID 1 support (only when used as init of a bare rootfs) ---------- */
+static void init_as_pid1(void)
+{
+    if (getpid() != 1) return;
+    mkdir("/proc", 0555); mkdir("/sys", 0555); mkdir("/dev", 0755); mkdir("/tmp", 0777);
+    mount("proc", "/proc", "proc", 0, NULL);
+    mount("sysfs", "/sys", "sysfs", 0, NULL);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+    mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
+}
+
+/* ---------- V833 disp2 layer + ION buffers ---------- */
+#define PW 720
+#define PH 1600
+#define LW UI_W
+#define LH UI_H
+
+static uint32_t *g_ion[2];
+static unsigned long long g_iommu[2];
+static int g_cur = 0;
+static int g_dispfd = -1;
+static uint32_t *g_rbuf = 0;
+static unsigned long long g_rbuf_iommu = 0;
+static int g_g2dfd = -1;
+static int g_ionfd = -1;
+
+static void ion_flush(void *vaddr, unsigned long len)
+{
+    struct { unsigned long start, end; } r;
+    r.start = (unsigned long)vaddr; r.end = r.start + len;
+    if (g_ionfd >= 0) ioctl(g_ionfd, 5, &r);
+}
+struct bb_ion_alloc { unsigned int len, align, heap_mask, flags, handle; };
+struct bb_ion_fd    { int handle, fd; };
+struct bb_iommu     { int fd; unsigned int iommu_addr; };
+
+static int ion_alloc_one(int ion, int cedar, unsigned long len, uint32_t **cpu, unsigned long long *iommu)
+{
+    struct bb_ion_alloc a; memset(&a, 0, sizeof a);
+    a.len = len; a.align = 4096; a.heap_mask = 5; a.flags = 3;
+    if (ioctl(ion, 0xc0144900, &a)) return -2;
+    struct bb_ion_fd f; memset(&f, 0, sizeof f); f.handle = a.handle;
+    if (ioctl(ion, 0xc0084902, &f)) return -3;
+    uint32_t *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, f.fd, 0);
+    if (m == MAP_FAILED) return -4;
+    ioctl(cedar, 0x206, 0);
+    struct bb_iommu ip; memset(&ip, 0, sizeof ip); ip.fd = f.fd;
+    if (ioctl(cedar, 0x502, &ip) || !ip.iommu_addr) return -5;
+    *cpu = m; *iommu = ip.iommu_addr; memset(m, 0, len);
+    return 0;
+}
+static int ion_disp_init(void)
+{
+    int ion = open("/dev/ion", O_RDWR | O_CLOEXEC);
+    int cedar = open("/dev/cedar_dev", O_RDWR | O_CLOEXEC);
+    if (ion < 0 || cedar < 0) return -1;
+    g_ionfd = ion;
+    unsigned long len = (unsigned long)PW * PH * 4;
+    for (int i = 0; i < 2; i++) { int r = ion_alloc_one(ion, cedar, len, &g_ion[i], &g_iommu[i]); if (r) return r; }
+    if (ion_alloc_one(ion, cedar, len, &g_rbuf, &g_rbuf_iommu) == 0) g_g2dfd = open("/dev/g2d", O_RDWR | O_CLOEXEC);
+    g_dispfd = open("/dev/disp", O_RDWR | O_CLOEXEC);
+    return g_dispfd < 0 ? -6 : 0;
+}
+static void disp_commit(unsigned long long addr)
+{
+    unsigned char cfg[224]; memset(cfg, 0, sizeof cfg);
+    *(unsigned int *)(cfg + 0) = 0;
+    cfg[4] = 16; cfg[5] = 1; cfg[6] = 0xff;
+    *(unsigned int *)(cfg + 16) = PW; *(unsigned int *)(cfg + 20) = PH;
+    *(unsigned long long *)(cfg + 32) = addr;
+    *(unsigned int *)(cfg + 80) = PW; *(unsigned int *)(cfg + 84) = PH;
+    *(unsigned int *)(cfg + 116) = 0;
+    *(unsigned long long *)(cfg + 160) = ((unsigned long long)PW) << 32;
+    *(unsigned long long *)(cfg + 168) = ((unsigned long long)PH) << 32;
+    *(unsigned int *)(cfg + 192) = 1;
+    *(unsigned int *)(cfg + 196) = 2;
+    *(unsigned int *)(cfg + 200) = 0;
+    unsigned int ar[3] = { 0, (unsigned int)(unsigned long)cfg, 1 };
+    ioctl(g_dispfd, 0x47, ar);
+}
+#define ROT_T 16
+static void rotate_full(const uint32_t *src, uint32_t *dst)
+{
+    for (int ly0 = 0; ly0 < LH; ly0 += ROT_T) {
+        int lye = ly0 + ROT_T; if (lye > LH) lye = LH;
+        for (int lx0 = 0; lx0 < LW; lx0 += ROT_T) {
+            int lxe = lx0 + ROT_T; if (lxe > LW) lxe = LW;
+            for (int lx = lx0; lx < lxe; lx++) {
+                const uint32_t *s = src + (size_t)ly0 * LW + lx;
+                uint32_t *d = dst + (size_t)lx * PW + (LH - 1 - ly0);
+                for (int ly = ly0; ly < lye; ly++) { *d = *s; s += LW; d -= 1; }
+            }
+        }
+    }
+}
+/* G2D (cmd 0x55 BITBLT_H, 96-byte image struct, physical/iommu addresses) */
+typedef struct { int x, y; unsigned int w, h; } g2d_rect_t;
+typedef struct { unsigned int w, h; } g2d_size_t;
+typedef struct { int x, y; } g2d_coor_t;
+typedef struct {
+    int bbuff; unsigned int color; int format; unsigned int laddr[3]; unsigned int haddr[3];
+    unsigned int width, height; unsigned int align[3]; g2d_rect_t clip_rect; g2d_size_t resize;
+    g2d_coor_t coor; unsigned int gamut; unsigned int use_phy_addr;
+} g2d_image_t;
+typedef struct { int flag_h; g2d_image_t src; g2d_image_t dst; } g2d_blt_t;
+#define G2D_CMD_BITBLT_H  0x55
+#define G2D_ROT_90        0x100
+static int g2d_rotate(unsigned int src_addr, unsigned int dst_addr)
+{
+    g2d_blt_t b; memset(&b, 0, sizeof b);
+    b.flag_h = G2D_ROT_90;
+    b.src.format = 0; b.src.use_phy_addr = 1; b.src.laddr[0] = src_addr;
+    b.src.width = LW; b.src.height = LH; b.src.clip_rect.w = LW; b.src.clip_rect.h = LH;
+    b.dst.format = 0; b.dst.use_phy_addr = 1; b.dst.laddr[0] = dst_addr;
+    b.dst.width = PW; b.dst.height = PH; b.dst.clip_rect.w = PW; b.dst.clip_rect.h = PH;
+    return ioctl(g_g2dfd, G2D_CMD_BITBLT_H, (unsigned long)&b);
+}
+static void flush_cb(lv_display_t *d, const lv_area_t *area, uint8_t *px)
+{
+    (void)area; (void)px;
+    g_dirty = 1;
+    lv_display_flush_ready(d);
+}
+
+/* ---------- GT911 touch over I2C ---------- */
+#define I2C_M_RD   0x0001
+#define I2C_RDWR   0x0707
+struct i2c_msg_u { uint16_t addr; uint16_t flags; uint16_t len; uint8_t *buf; };
+struct i2c_rdwr_u { struct i2c_msg_u *msgs; uint32_t nmsgs; };
+static int g_i2cfd = -1, g_gtaddr = 0x14;
+static int g_tx = 0, g_ty = 0, g_tpress = 0;
+static int g_presses = 0, g_last_x = 0, g_last_y = 0, g_i2c_err = 0;
+static volatile int g_cal_mode = 0;
+void touch_stats(int *presses, int *x, int *y, int *down)
+{
+    if (presses) *presses = g_presses; if (x) *x = g_last_x; if (y) *y = g_last_y; if (down) *down = g_tpress;
+}
+void touch_raw(int *rx, int *ry, int *down) { if (rx) *rx = g_tx; if (ry) *ry = g_ty; if (down) *down = g_tpress; }
+void touch_set_cal_mode(int on) { g_cal_mode = on; }
+static volatile int g_cal_req = 0;
+static void on_sigusr2(int s) { (void)s; g_cal_req = 1; }   /* kill -USR2 $(pidof bimo) -> calibration screen */
+static int gt_rd(uint16_t reg, uint8_t *buf, int len)
+{
+    uint8_t ra[2] = { (uint8_t)(reg >> 8), (uint8_t)(reg & 0xff) };
+    struct i2c_msg_u m[2] = { { (uint16_t)g_gtaddr, 0, 2, ra }, { (uint16_t)g_gtaddr, I2C_M_RD, (uint16_t)len, buf } };
+    struct i2c_rdwr_u d = { m, 2 };
+    return ioctl(g_i2cfd, I2C_RDWR, &d);
+}
+static int gt_wr1(uint16_t reg, uint8_t v)
+{
+    uint8_t t[3] = { (uint8_t)(reg >> 8), (uint8_t)(reg & 0xff), v };
+    struct i2c_msg_u m = { (uint16_t)g_gtaddr, 0, 3, t };
+    struct i2c_rdwr_u d = { &m, 1 };
+    return ioctl(g_i2cfd, I2C_RDWR, &d);
+}
+static pthread_mutex_t g_i2c_mx = PTHREAD_MUTEX_INITIALIZER;
+static int gt_rd_l(uint16_t reg, uint8_t *buf, int len) { pthread_mutex_lock(&g_i2c_mx); int r = gt_rd(reg, buf, len); pthread_mutex_unlock(&g_i2c_mx); return r; }
+static int gt_wr_l(uint16_t reg, const uint8_t *v, int len)
+{
+    uint8_t t[2 + 200]; if (len > 200) return -1;
+    t[0] = (uint8_t)(reg >> 8); t[1] = (uint8_t)(reg & 0xff); memcpy(t + 2, v, (size_t)len);
+    struct i2c_msg_u m = { (uint16_t)g_gtaddr, 0, (uint16_t)(2 + len), t };
+    struct i2c_rdwr_u d = { &m, 1 };
+    pthread_mutex_lock(&g_i2c_mx); int r = ioctl(g_i2cfd, I2C_RDWR, &d); pthread_mutex_unlock(&g_i2c_mx);
+    return r;
+}
+
+/* ---- GT911 configuration block 0x8047..0x8100 (184 cfg bytes + checksum + fresh flag) ----
+ * 0x8047 version, 0x8048/49 X max, 0x804A/4B Y max, 0x8053 Screen_Touch_Level,
+ * 0x8054 Screen_Leave_Level (lower = more sensitive), 0x80FF checksum, 0x8100 config_fresh. */
+#define GT_CFG_BASE 0x8047
+#define GT_CFG_LEN  184
+#define GT_CFG_BAK  "/etc/gt911_config.bin"
+static uint8_t g_gtcfg[GT_CFG_LEN + 2];
+static int g_gtcfg_ok = 0;
+static uint8_t gt_cfg_checksum(const uint8_t *c) { unsigned s = 0; for (int i = 0; i < GT_CFG_LEN; i++) s += c[i]; return (uint8_t)((~s) + 1); }
+static int gt_cfg_read(uint8_t *c)
+{
+    if (gt_rd_l(GT_CFG_BASE, c, GT_CFG_LEN + 2) < 0) return -1;
+    return gt_cfg_checksum(c) == c[GT_CFG_LEN] ? 0 : -2;
+}
+static int gt_cfg_write(uint8_t *c)
+{
+    c[GT_CFG_LEN] = gt_cfg_checksum(c); c[GT_CFG_LEN + 1] = 1;     /* checksum + config_fresh */
+    if (gt_wr_l(GT_CFG_BASE, c, GT_CFG_LEN + 2) < 0) return -1;
+    usleep(100000);
+    uint8_t back[GT_CFG_LEN + 2];
+    if (gt_cfg_read(back) < 0) return -2;
+    return memcmp(back, c, GT_CFG_LEN) == 0 ? 0 : -3;
+}
+static void gt_cfg_init(void)
+{
+    if (gt_cfg_read(g_gtcfg) != 0) { blog("touch: config read failed (checksum?)"); return; }
+    g_gtcfg_ok = 1;
+    blog("touch: cfg ver 0x%02x res %dx%d touch_level %d leave_level %d",
+         g_gtcfg[0], g_gtcfg[1] | (g_gtcfg[2] << 8), g_gtcfg[3] | (g_gtcfg[4] << 8), g_gtcfg[0x8053 - GT_CFG_BASE], g_gtcfg[0x8054 - GT_CFG_BASE]);
+    if (!file_exists(GT_CFG_BAK)) {                     /* keep the factory config once, for restore */
+        int fd = open(GT_CFG_BAK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { write(fd, g_gtcfg, GT_CFG_LEN); close(fd); sync(); blog("touch: factory config saved to " GT_CFG_BAK); }
+    }
+}
+/* hi=1: lower the touch/leave thresholds to ~60 % of factory (clamped); hi=0: factory values */
+int touch_set_sensitivity(int hi)
+{
+    if (!g_gtcfg_ok) return -1;
+    uint8_t fac[GT_CFG_LEN]; int fd = open(GT_CFG_BAK, O_RDONLY);
+    if (fd < 0 || read(fd, fac, GT_CFG_LEN) != GT_CFG_LEN) { if (fd >= 0) close(fd); memcpy(fac, g_gtcfg, GT_CFG_LEN); } else close(fd);
+    uint8_t c[GT_CFG_LEN + 2]; memcpy(c, g_gtcfg, sizeof c);
+    int tl = fac[0x8053 - GT_CFG_BASE], ll = fac[0x8054 - GT_CFG_BASE];
+    /* factory: 20 ms scan (0x8056=0x0f), first-touch filter 3 frames (0x8050 bits 7:6),
+     * low-power after 3 s (0x8055). Together a tap had to last >60 ms to be reported at
+     * all, and the first tap after idle hit the slow low-power scan. High profile:
+     * 5 ms scan, no first-touch filter, low-power only after 15 s idle. */
+    int filt = fac[0x8050 - GT_CFG_BASE], rate = fac[0x8056 - GT_CFG_BASE], lp = fac[0x8055 - GT_CFG_BASE];
+    if (hi) {
+        tl = tl * 6 / 10; ll = ll * 6 / 10; if (tl < 8) tl = 8; if (ll < 5) ll = 5; if (ll >= tl) ll = tl - 2;
+        filt = (filt & 0x3f) > 4 ? 4 : (filt & 0x3f);     /* first-touch filter 0, normal filter <= 4 */
+        rate = 0x00; lp = 0x0f;
+    }
+    if (c[0x8053 - GT_CFG_BASE] == tl && c[0x8054 - GT_CFG_BASE] == ll && c[0x8050 - GT_CFG_BASE] == filt &&
+        c[0x8056 - GT_CFG_BASE] == rate && c[0x8055 - GT_CFG_BASE] == lp) { blog("touch: sensitivity already %s", hi ? "high" : "normal"); return 0; }
+    c[0x8053 - GT_CFG_BASE] = (uint8_t)tl; c[0x8054 - GT_CFG_BASE] = (uint8_t)ll;
+    c[0x8050 - GT_CFG_BASE] = (uint8_t)filt; c[0x8056 - GT_CFG_BASE] = (uint8_t)rate; c[0x8055 - GT_CFG_BASE] = (uint8_t)lp;
+    int r = gt_cfg_write(c);
+    if (r == -3) {                                      /* chip kept the old config: bump the version byte and retry */
+        c[0] = (uint8_t)(c[0] + 1); r = gt_cfg_write(c);
+    }
+    if (r == 0) { memcpy(g_gtcfg, c, sizeof c); blog("touch: sensitivity %s (touch_level %d leave_level %d filter 0x%02x scan %d ms lowpower %d s ver 0x%02x)", hi ? "HIGH" : "normal", tl, ll, filt, 5 + (rate & 0xf), lp, c[0]); }
+    else blog("touch: sensitivity write failed (%d)", r);
+    return r;
+}
+int touch_sensitivity_levels(int *touch_level, int *leave_level)
+{
+    if (!g_gtcfg_ok) return -1;
+    *touch_level = g_gtcfg[0x8053 - GT_CFG_BASE]; *leave_level = g_gtcfg[0x8054 - GT_CFG_BASE]; return 0;
+}
+
+static void *touch_thread(void *a);
+static void gt911_init(void)
+{
+    int f = open("/sys/bus/i2c/drivers/gt9xxnew_ts/unbind", O_WRONLY);
+    if (f >= 0) { write(f, "3-0014", 6); close(f); }
+    g_i2cfd = open("/dev/i2c-3", O_RDWR | O_CLOEXEC);
+    if (g_i2cfd < 0) { blog("touch: no /dev/i2c-3"); return; }
+    uint8_t id[4] = {0};
+    if (gt_rd(0x8140, id, 4) < 0) { g_gtaddr = 0x5d; (void)gt_rd(0x8140, id, 4); }
+    blog("touch: GT9xx id %c%c%c%c @0x%02x", id[0], id[1], id[2], id[3], g_gtaddr);
+    gt_cfg_init();
+    if (g_cfg.touch_hi_sens) touch_set_sensitivity(1);
+    pthread_t th; pthread_create(&th, NULL, touch_thread, NULL); pthread_detach(th);
+}
+/* synthetic tap (hub {"t":"tap","x":..,"y":..}) for remote control / latency tests */
+static volatile int g_inj_x = -1, g_inj_y = -1; static volatile uint32_t g_inj_until = 0;
+void touch_inject(int x, int y, int ms)
+{
+    /* x,y are UI coordinates: convert to raw through the inverse calibration */
+    if (g_cfg.tcal_valid) {
+        const float *t = g_cfg.tcal; float det = t[0] * t[4] - t[1] * t[3];
+        if (det > 1e-6f || det < -1e-6f) {
+            float ux = x - t[2], uy = y - t[5];
+            x = (int)(( t[4] * ux - t[1] * uy) / det + 0.5f);
+            y = (int)((-t[3] * ux + t[0] * uy) / det + 0.5f);
+        }
+    } else y = y * 715 / LH;
+    g_inj_x = x; g_inj_y = y; g_inj_until = tick_ms() + (ms > 0 ? ms : 90);
+    blog("touch: inject raw %d,%d for %d ms", x, y, ms);
+}
+/* GT911 poll thread: 100 Hz, independent of the UI loop so a slow I2C
+ * transaction (the bus is shared with the camera decoder) never stalls LVGL.
+ * Release = explicit np=0 report OR no report for 150 ms while pressed. */
+static volatile int g_i2c_slow = 0;
+static volatile uint32_t g_press_seq = 0; static volatile int g_press_x = 0, g_press_y = 0;
+uint32_t touch_press_seq(int *rx, int *ry) { if (rx) *rx = g_press_x; if (ry) *ry = g_press_y; return g_press_seq; }
+#include <sys/syscall.h>
+static void *touch_thread(void *a)
+{
+    (void)a;
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -12);  /* touch sampling beats everything */
+    uint32_t last_report = 0; int timeouts = 0; int releases = 0;
+    for (;;) {
+        if (g_inj_x >= 0) {                      /* synthetic tap: behaves exactly like chip reports */
+            if (tick_ms() < g_inj_until) {
+                g_tx = g_inj_x; g_ty = g_inj_y;
+                if (!g_tpress) { g_press_x = g_tx; g_press_y = g_ty; g_press_seq++; }
+                g_tpress = 1; last_report = tick_ms();
+            } else g_inj_x = -1;
+            usleep(10000); continue;
+        }
+        uint8_t b[10] = {0};
+        uint32_t t0 = tick_ms();
+        int rc = gt_rd_l(0x814E, b, 10);
+        uint32_t dt = tick_ms() - t0;
+        if (dt > 40 && ++g_i2c_slow <= 10) blog("touch: slow i2c read %u ms (#%d)", dt, g_i2c_slow);
+        if (rc >= 0) {
+            uint8_t st = b[0];
+            if (st & 0x80) {
+                int np = st & 0x0f;
+                if (np > 0) {
+                    uint8_t *p = &b[1]; g_tx = p[1] | (p[2] << 8); g_ty = p[3] | (p[4] << 8);
+                    if (!g_tpress) { g_press_x = g_tx; g_press_y = g_ty; g_press_seq++; }   /* latch the edge */
+                    g_tpress = 1; last_report = tick_ms();
+                }
+                else { if (g_tpress && ++releases <= 10) blog("touch: release report"); g_tpress = 0; }
+                { uint8_t z = 0; gt_wr_l(0x814E, &z, 1); }
+            } else if (g_tpress && tick_ms() - last_report > 90) {   /* this panel never sends np=0: the timeout IS the release (reports come every ~10 ms) */
+                g_tpress = 0;
+                if (++timeouts <= 10) blog("touch: release by timeout (#%d)", timeouts);
+            }
+        } else if (++g_i2c_err == 1 || g_i2c_err % 500 == 0) blog("touch: i2c read error %d (count %d)", errno, g_i2c_err);
+        usleep(10000);
+    }
+    return NULL;
+}
+static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    /* every press edge latched by the touch thread is delivered as at least one
+     * PRESSED sample followed by RELEASED, so a tap shorter than one LVGL loop
+     * (which can be 50-90 ms while camera panes redraw) can no longer be missed */
+    static uint32_t seen_seq = 0; static int pending_release = 0, synth_x = 0, synth_y = 0;
+    int rx, ry, down;
+    if (pending_release) { pending_release = 0; rx = synth_x; ry = synth_y; down = g_tpress; if (!down) { /* fallthrough reports release */ } }
+    else if (g_press_seq != seen_seq) { seen_seq = g_press_seq; rx = g_press_x; ry = g_press_y; down = 1; synth_x = rx; synth_y = ry; pending_release = 1; }
+    else { rx = g_tx; ry = g_ty; down = g_tpress; }
+    int lx, ly;
+    if (g_cfg.tcal_valid) {
+        const float *t = g_cfg.tcal;
+        lx = (int)(t[0] * rx + t[1] * ry + t[2] + 0.5f);
+        ly = (int)(t[3] * rx + t[4] * ry + t[5] + 0.5f);
+    } else { lx = rx; ly = (ry * LH) / 715; }
+    if (lx < 0) lx = 0; if (lx >= LW) lx = LW - 1;
+    if (ly < 0) ly = 0; if (ly >= LH) ly = LH - 1;
+    if (g_cal_mode) { data->point.x = lx; data->point.y = ly; data->state = LV_INDEV_STATE_RELEASED; return; }
+    static int was_down = 0;
+    if (down && !was_down) {
+        g_presses++; g_last_x = lx; g_last_y = ly;
+        if (g_presses <= 20) blog("touch: press #%d at %d,%d (raw %d,%d)", g_presses, lx, ly, rx, ry);
+    }
+    if (!down && was_down && g_presses <= 20) blog("touch: click done at %d,%d", lx, ly);
+    if (down) { g_last_x = lx; g_last_y = ly; }
+    was_down = down;
+    data->point.x = lx; data->point.y = ly;
+    data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+static void dump_ui(void)
+{
+    FILE *f = fopen("/tmp/ui.bgra", "wb");
+    if (f) {
+        static uint32_t line[LW / 2];
+        for (int y = 0; y < LH; y += 2) {
+            const uint32_t *s = g_rbuf + (size_t)y * LW;
+            for (int x = 0; x < LW / 2; x++) line[x] = s[x * 2];
+            fwrite(line, 4, LW / 2, f);
+        }
+        fclose(f);
+    }
+    FILE *g = fopen("/tmp/ui_full.bgra", "wb");
+    if (g) { fwrite(g_rbuf, 4, (size_t)LW * LH, g); fclose(g); }
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    init_as_pid1();
+    signal(SIGUSR1, on_sigusr1);
+    signal(SIGUSR2, on_sigusr2);
+    signal(SIGPIPE, SIG_IGN);
+    install_crash_handler();
+    setpriority(PRIO_PROCESS, 0, -5);
+    blog("BIMO Command OS %s starting (pid %d)", BIMO_VERSION, getpid());
+    cfg_load();
+    sd_init();
+    audio_init();
+    set_brightness(g_cfg.brightness);
+
+    int rc = ion_disp_init();
+    blog("disp: ion_disp_init=%d iommu0=0x%llx g2d=%d", rc, g_iommu[0], g_g2dfd);
+
+    lv_init();
+    lv_tick_set_cb(tick_ms);
+    lv_display_t *disp = lv_display_create(LW, LH);
+    size_t rbsz = (size_t)LW * LH * 4;
+    if (!g_rbuf) g_rbuf = malloc(rbsz);
+    lv_display_set_buffers(disp, g_rbuf, NULL, rbsz, LV_DISPLAY_RENDER_MODE_DIRECT);
+    lv_display_set_flush_cb(disp, flush_cb);
+
+    gt911_init();
+    lv_indev_t *in = lv_indev_create();
+    lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(in, touch_read);
+
+    g_front = cam_open("/dev/video0", FRONT_W, FRONT_H);
+    g_rear  = cam_open("/dev/video1", REAR_W,  REAR_H);
+    cam_set_params(g_front, &g_cfg.cam[0]); cam_set_params(g_rear, &g_cfg.cam[1]);
+    blog("cams: front=%p rear=%p", (void *)g_front, (void *)g_rear);
+
+    mirror_init(UI_W, UI_H);
+    hub_init();
+    net_init();
+
+    ui_build();
+    if (g_dispfd >= 0) disp_commit(g_iommu[g_cur]);
+    blog("ui: up");
+    watchdog_start(30);
+
+    /* loop profiler: worst LVGL handler time and worst flip time per 5 s window */
+    uint32_t prof_t0 = tick_ms(), prof_lv_max = 0, prof_flip_max = 0, prof_frames = 0, prof_lv_sum = 0, prof_loops = 0;
+    for (;;) {
+        uint32_t t0 = tick_ms();
+        uint32_t idle = lv_timer_handler();
+        uint32_t t1 = tick_ms();
+        if (t1 - t0 > prof_lv_max) prof_lv_max = t1 - t0;
+        prof_lv_sum += t1 - t0; prof_loops++;
+        if (g_dump) { dump_ui(); g_dump = 0; }
+        if (g_cal_req) { g_cal_req = 0; ui_calibrate_start(); }
+        if (g_dirty) {
+            int back = g_cur ^ 1, done = 0;
+            if (g_g2dfd >= 0) {
+                ion_flush(g_rbuf, (unsigned long)LW * LH * 4);
+                done = (g2d_rotate((unsigned int)g_rbuf_iommu, (unsigned int)g_iommu[back]) == 0);
+            }
+            if (!done && g_ion[back]) rotate_full(g_rbuf, g_ion[back]);
+            if (g_dispfd >= 0) disp_commit(g_iommu[back]);
+            g_cur = back; g_dirty = 0;
+            uint32_t t2 = tick_ms();
+            if (t2 - t1 > prof_flip_max) prof_flip_max = t2 - t1;
+            prof_frames++;
+        }
+        if (t1 - prof_t0 >= 30000) {
+            blog("prof: lvgl max %u ms avg %u ms over %u loops, %u frames (flip max %u ms)",
+                 prof_lv_max, prof_loops ? prof_lv_sum / prof_loops : 0, prof_loops, prof_frames, prof_flip_max);
+            prof_t0 = t1; prof_lv_max = prof_flip_max = prof_frames = prof_lv_sum = prof_loops = 0;
+        }
+        if (idle > 16) idle = 16;
+        usleep(idle * 1000);
+    }
+    return 0;
+}

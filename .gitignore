@@ -1,0 +1,10 @@
+# toolchain + LVGL source tree (1.2 GB): see docs/HANDOFF.md section 2
+build/
+firmware/obj/
+*.o
+# other projects that shared this folder (not part of the display project)
+giga_*/
+roadscout_esp32*/
+ospree/
+__pycache__/
+*.pyc

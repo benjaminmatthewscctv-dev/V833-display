@@ -1,0 +1,194 @@
+# BIMO Command OS on the V833 display: hand-off (2026-10-21)
+
+Everything a new owner needs to build, flash and extend the firmware on the salvaged
+1600x720 dash display, plus the deck-side scripts that feed it. Written for the
+cyberdeck session taking the project over; `docs/README.md` is the architecture
+overview, `deploy/README.md` the flashing cheat-sheet, `clients/README.md` the
+Pi/phone/PC clients.
+
+## 1. The board
+
+| Item | Fact |
+|---|---|
+| Board | T86_V213_ABD3, Allwinner **V833** (single Cortex-A7 @ 1.2 GHz, NEON), 256 MB DDR3 (253 MB usable), Puya SPI NOR 16 MB |
+| OS | stock Tina Linux, kernel **4.9.118** (sun8iw19), musl userspace, busybox; stock dashcam app `sdvcam` (we bypass it, never removed) |
+| Panel / touch | 1600x720 landscape through disp2 + G2D (hardware 90 deg rotate, cmd 0x55); **GT911** touch on `/dev/i2c-3`, read directly (the kernel driver reports 0,0) |
+| Cameras | front **gc2083** 1920x1080 (V4L2 mplane NV12, converted to 800x450), rear **tp9950** AV-in 960x1080 (to 440x248) |
+| WiFi | AP6334 (`bcmdhd.ko`, firmware under `/etc/firmware/ap6334/`); `frameburst=1` in its `config.txt`; nl80211 power save off by the app |
+| Audio | mic = codec `hw:0,0`; speaker = I2S card `hw:1,0` @ 16 kHz stereo through an external amp enabled by `/sys/class/leds/spk_en/brightness` |
+| SD card | `/dev/mmcblk0`, FAT32 superfloppy (stock), mounted at `/mnt/sd`; no swap support in this kernel |
+| USB | `adb` gadget, device serial **bimo0001** (VID:PID 18d1:d002); plus a CDC-NCM gadget `ncm.usb0` 192.168.7.1 (works with Linux hosts; Windows drops it: "Wrong NDP SIGN") |
+| Watchdog | `/dev/watchdog0`, armed by the app once the UI is up (16 s), fed by a thread |
+| Flash layout (mtd) | boot0 / uboot / boot / rootfs (squashfs) / **overlay** (jffs2, the writable `/etc`) / **extend** (tail unused by stock: our binary lives there from block 2048) / data; readbacks of every stock partition are in `deploy/*_stock.bin`, full 16 MB dumps in `flash_dump_original.bin` (untouched) and `flash_dump.bin` |
+| Serial | pads mapped in `V833_board_notes.md`; boot log captured with the GIGA sniffer in `boot_log.txt` |
+
+## 2. Build
+
+- Toolchain: **arm-gnu-toolchain 13.3.rel1 mingw-w64 arm-none-linux-gnueabihf** (Windows, used from Git Bash).
+  It is expected at `build/tc/<toolchain dir>/bin/arm-none-linux-gnueabihf-gcc.exe` (the zip `build/arm-toolchain.zip`,
+  254 MB, is kept locally; `build/` is not in git). Any arm-none-linux-gnueabihf GCC that can link `-static` glibc works.
+- LVGL **9.2.3** source at `build/lvgl` (not in git: clone the 9.2.3 tag of lvgl/lvgl there). `firmware/lv_conf.h` is ours.
+- `bash firmware/build.sh` compiles LVGL once into `firmware/obj/liblvgl.a` (delete it to rebuild LVGL, e.g. after a
+  `lv_conf.h` change), then the app: `-O2 -g -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -static`. Output
+  `firmware/bimo` (stripped, ~980 KB) and `firmware/bimo.dbg` (symbols for `addr2line` on crash backtraces).
+- The script `unset`s `MSYS_NO_PATHCONV` itself (gcc.exe needs MSYS path conversion). Build from Git Bash, not PowerShell.
+- Gotcha: LVGL's `lv_label_set_text_fmt` has no `%f`; format floats with libc `snprintf` first or the va_args
+  misalign and the app crashes (then the watchdog reboots the board).
+
+## 3. Flash / run
+
+Everything goes over adb (`adb devices` shows `bimo0001`). Scripts in `deploy/` (PowerShell, run from the project root).
+
+- Dev loop: `deploy\push-bimo.ps1 [-Log] [-Shot]` pushes `firmware\bimo` to `/tmp`, restarts it, sets forwards
+  `localhost:5833` (mirror) and `localhost:5834` (hub); `-Shot` saves a screenshot. **Order matters**: push to
+  `/tmp/bimo_new` first, then `killall bimo; mv; start` in one shell. Killing bimo before a slow push trips the 16 s
+  watchdog and the board reboots mid-push (the script does it right; do the same by hand).
+- Permanent: `deploy\install-bimo.ps1` writes the binary to the extend partition tail (`/dev/mtdblock4`, bs 4096,
+  seek 2048), verifies the padded md5 by reading `/dev/mtd4` after `drop_caches` (the first NOR write is silently
+  dropped by the mtdblock cache every time; the script rewrites once and re-verifies), rewrites `/etc/tc_hook` with
+  the block count, installs `/etc/init.d/S99zdiag`, brings WiFi down and does `reboot -f` (a plain `reboot` can hang
+  the board in the WiFi driver).
+- Boot path: stock `S12app` runs `/etc/tc_hook` (on the jffs2 overlay) which `dd`s the extend tail to `/tmp/bimo` and
+  execs it instead of `sdvcam`. `S99zdiag` builds the adb+NCM composite gadget ~12 s after boot. Remove `/etc/tc_hook`
+  to fall back to the stock app. Recovery over FEL (`flash-bimo.ps1`, `restore-stock.ps1`, overlay helpers) is documented
+  in `deploy/README.md`; the overlay/boot images are in `deploy/`.
+- Logs: `/tmp/bimo.log` (tmpfs, lost on reboot) and a copy per boot on the SD card `/mnt/sd/bimo/logs/bimo_NNNN.log`
+  (crash handler backtraces land there). `kill -USR1 $(pidof bimo)` dumps the UI as `/tmp/ui.bgra` (800x360 BGRA,
+  `ffmpeg -f rawvideo -pixel_format bgra -video_size 800x360 -i ui.bgra ui.png`).
+- Config: `/etc/bimo.conf` (key=value; written by the app; backed up to `/mnt/sd/bimo/backup/`). GT911 register config
+  is in `/etc/gt911_config.bin`. The app's REBOOT button and the hub `wifi` message both save the config first.
+
+## 4. Networking
+
+- STA mode: `wifi_mode=sta`, `sta_ssid`, `sta_pass`, optional `sta_bssid` (lock to one AP) and `sta_avoid`
+  (space-separated BSSIDs written as `bssid_blacklist`). wpa_supplicant + udhcpc. If STA fails for 60 s the app
+  falls back to its own AP.
+- AP mode (fallback or chosen): SSID **BIMO-DECK**, pass `bimo-deck-2026` (default in `sysmon.c`), hostapd + udhcpd,
+  the display is **192.168.43.1**.
+- Today's state (2026-10-21): STA on "TechUP Huntsville", house address 192.168.1.78. No BSSID lock. The avoid list
+  that held the phone hotspot's BSSID (5e:dc:49:19:82:cd, the 10.57.95.x network, because it once appeared at home with
+  the same SSID) was **cleared** so the display joins the phone hotspot on the road. Put it back with
+  `python clients/linux/bimohub.py --host <display> --wifi "TechUP Huntsville" <pass> --avoid "5e:dc:49:19:82:cd"`.
+- The hub also accepts `{"t":"wifi","mode":"sta|ap|off","ssid":..,"pass":..,"bssid":..,"avoid":".."}` (absent keys
+  clear bssid/avoid) and `{"t":"wpa","cmd":"STATUS"}` (wpa_cli pass-through, reply `{"t":"wpa","rc":n,"resp":".."}`).
+- Beacon: every second the display broadcasts UDP **5832** `{"name":"BIMO-DISPLAY","ip":"..","hub":5834,"mirror":5833}`.
+  Phone hotspots do not relay broadcasts between clients, so `clients/linux/bimohub.py` falls back to reading
+  `~/bimo/.display_host` (an address written by another helper) and then sweeping the host's non-loopback,
+  non-Tailscale /24s for an open 5834 (added today, ~1 s per /24).
+- WiFi throughput to the display on 2.4 GHz has been poor (0.1-0.25 MB/s); 5 GHz at home is fine. The USB NCM link
+  (Linux host only) does ~29 MB/s.
+
+## 5. Protocols
+
+### Mirror / map port, TCP 5833 (`firmware/mirror.c`, `mirror.h`)
+Two formats, auto-detected: raw MJPEG (a stream of FFD8..FFD9 JPEGs, e.g. ffmpeg `-f mjpeg tcp://display:5833`,
+JPEGs must be 4:2:0) or **BMR1 framed**:
+```
+u8 magic[4]="BMR1"; u8 type; u8 flags; u16 reserved; u32 len (little endian); payload
+client -> display:  1 JPEG frame   2 HELLO json   3 PING
+display -> client:  4 TOUCH json   5 KEY json     6 ACK json   7 PONG   8 BYE json (end of session: do not reconnect)
+HELLO {"name":"Pixel","role":"phone|deck|map|...","w":1080,"h":2400,"touch":true}
+TOUCH {"t":"touch","x":0.42,"y":0.61,"s":1}   normalized; s 0 up, 1 down, 2 move
+KEY   {"t":"key","k":"back|home|recent|volup|voldown|power"}
+BYE   {"t":"bye","reason":"closed on display"}
+```
+Decoding is software (TJpgDec, scale 1/1..1/8 to fit), one source decoded at a time (the active one). Frames should be
+**multiples of 16 px** (MCU aligned; other sizes sheared the picture), baseline 4:2:0, ideally < 150 KB. Budget: an
+800x480 frame costs ~40-60 ms, 960x640 ~80-100 ms on this core, so screen mirrors run ~10-15 fps and the map 1-3 fps.
+A source with role **`map`** is never listed as a screen in the MIRROR view and never auto-activated: the GPS view's MAP
+mode activates it and shows it 1:1 in a 960x640 canvas (so render the map at exactly 960x640).
+
+### Hub, TCP 5834, JSON lines (`firmware/hub.c`, `hub.h`)
+```
+node -> display
+ {"t":"hello","name":"deckhub","role":"deck|bimo|studio|radar|phone|other","ver":"1.1"}
+ {"t":"telemetry","k":"cpu","label":"CPU","v":12,"u":"%","min":0,"max":100}   or {"t":"telemetry","items":[...]}; text values allowed
+ {"t":"controls","items":[{"id":"mirror","label":"MIRROR SCREEN","kind":"toggle|button|slider","v":0,"min":0,"max":100,"group":"Display","color":"accent|ok|warn|alert|info"}]}
+ {"t":"state","id":"mirror","v":1}                       a control's value changed on the node
+ {"t":"log","lvl":"info|warn|err","msg":".."}            {"t":"event","title":"..","msg":"..","lvl":"info|warn|alert"}  (toast + feed)
+ {"t":"radar","band":"K","freq":24.150,"str":6,"dir":"front","alert":true,"speed":64,"limit":55,"mode":"highway","text":".."} / {"t":"radar","alert":false}
+ {"t":"gps","src":"deck|phone","recv":"uno-q|giga|phone|fused","fix":0..3,"lat":..,"lon":..,"alt":m,"mph":..,"hdg":deg,"course":deg,"sats":n,"vis":n,"hdop":..,"acc":m,"utc":"HH:MM:SS"}
+ {"t":"nav","active":true,"status":"driving","dest":"..","step":"Turn right onto ..","dist":"0.4 mi","remaining":"12 mi","eta":"18:40","where":".."}
+ {"t":"view","name":"deck|mirror|cams|radar|gps|bimo|cyberdeck|studio|system"}   remote view switch (also test hooks: calibrate, snap_front/rear, dump_front/rear, blit_nn/bl, sens_hi/lo)
+ {"t":"tap","x":1550,"y":690,"ms":90}                    synthetic touch in UI coordinates (tests)
+ {"t":"tone","name":"notify"}   {"t":"wifi",...}   {"t":"wpa",...}   {"t":"ping"}
+display -> node
+ {"t":"hello","name":"BIMO-DISPLAY","ver":"1.0.0"}     {"t":"ctrl","id":"mirror","v":1}     {"t":"cmd","id":"nav_go","text":"123 Main St"}     {"t":"pong"}
+```
+Limits: 8 clients, 24 telemetry tiles and 32 controls per node, 640 JSON tokens / 12 KB per line (a 30-button
+controls batch fits). Up to 6 GPS sources are kept (per node+src); "best" = freshest live fix, highest fix quality
+first, or the preferred src chosen on the GPS view (AUTO/DECK/PHONE).
+
+### Clients (`clients/`)
+- `linux/bimohub.py`: library + CLI (`--status`, `--wifi SSID PASS [--bssid] [--avoid]`, `--ap`, `--view NAME`).
+- `linux/deck_agent.py`: the cyberdeck's node (runs on deckhub as `~/bimo/deck_agent.py`, cron `@reboot`). Telemetry
+  (CPU/RAM/load/temp, mirror state, deck window tab, GPS summary, map stream state), controls (MIRROR SCREEN, MIRROR ALL,
+  GPS/RADAR/DECK VIEW, STOP NAV, MAP STREAM, ZOOM +/-/AUTO, HEADING UP, the ten deck tabs + NEXT PAGE, shortcuts), GPS
+  from the Pi app's `GET /gps` (2 Hz, per receiver), directions from `GET /nav`, `nav_go` cmd -> `POST /nav/go`,
+  tabs -> `POST /ui/tab`. Needs the cyberdeck app on `http://127.0.0.1:8130` (`--hub`).
+- `linux/deck_map.py`: fallback map renderer (OSM tiles cached in `~/bimo/tiles`, route from `/gev/route`, destination,
+  deck marker, scale bar) streamed as role `map` at 960x640. **Stands down** while `~/bimo/.map_external` names a live
+  pid (the deck's own `deck-display-map` renderer writes it while connected).
+- `linux/bimo-mirror.py`: screen mirror client (grim on Wayland, `--output DSI-2|all`, ffmpeg/mss elsewhere) with touch
+  injection through `bimo_uinput.py` (uinput virtual touchscreen; labwc maps it to DSI-2). Exits on BYE.
+- `linux/bimo_agent.py` (BIMO's Pi), `radar_agent.py`, `obs_bridge.py`: nodes for the other views.
+- `android/`: the original standalone BIMO Mirror app; superseded by DeckD 2.8's "BIMO display" tool
+  (AI-Cyberdeck `android/deckd/app/src/main/java/com/cyberdeck/bimo/`): BimoMirrorService (projection -> BMR1),
+  BimoTouchService (accessibility), BimoHub (hub 5834, GPS from PhoneSensorsService), BimoActivity.
+
+## 6. The display's views (`firmware/view_*.c`, shell in `ui.c`)
+Rail (9 buttons, 70 px): DECK, MIRROR, CAMS, RADAR, GPS, BIMO, DECK PC, STUDIO, SYSTEM. Top bar: WiFi, USB, mirror,
+nodes, radar chips, SoC temperature, clock. Toasts and a radar alert banner overlay every view.
+- **DECK** (home): links, nodes, events, front camera live + rear thumbnail, BIMO quick tiles, meters, radar status, GPS line.
+- **MIRROR**: source tabs (screens only), FILL/TOUCH toggles, Android keys, FULL, red **END** (BYE + close), the
+  **CYBERDECK tab row** (STATS..STUDIO + PAGE>) while a deck node is on the hub: a tap sends ctrl `tab_<id>` (the agent
+  POSTs `/ui/tab`, the deck window follows and reports its tab, which lights the matching button) and starts the deck
+  mirror if none runs; a directions banner bottom-right while the deck navigates.
+- **CAMS**: both cameras, snapshots to the SD card, rear AV takeover (fullscreen when a signal appears).
+- **RADAR**: band/strength/direction from the radar node, speed (from the GPS view's source when the detector has none),
+  limit, mode, history, mute/tones/test.
+- **GPS** (the "NAV tab"): readout (speed, max/avg/moving, heading + cardinal, lat/lon, altitude ft, fix pill, sats/HDOP/
+  accuracy, UTC, source and age, trip meter with RESET). Right side switches **MAP** (960x640 canvas showing the `map`
+  source, "waiting for the cyberdeck's map" when none, directions overlay) / **DETAILS** (compass rose with needle,
+  DIRECTIONS block with NAVIGATE TO text box -> `cmd nav_go` and STOP -> `ctrl nav_stop`, speed limit, SOURCES list,
+  USE AUTO/DECK/PHONE, SD CARD LOG 1 Hz CSV `/mnt/sd/bimo/gps/YYYYMMDD.csv`). Config keys `gps_src`, `gps_log`, `gps_map`.
+- **BIMO / DECK PC / STUDIO** (`view_hub.c`): generic node views: telemetry tiles, grouped controls, node log.
+- **SYSTEM**: NETWORK (STA/AP, join with on-screen keyboard, avoid/lock), DISPLAY & BEHAVIOUR (brightness, rear takeover,
+  mirror touch, radar tones, touch calibration, touch sensitivity toggle), CAMERAS (AWB/gains per camera), ABOUT & LOG.
+
+## 7. Touch (hard-won)
+GT911 config block 0x8047-0x8100 written by the app (thresholds 60/42 in "high sensitivity", 100/70 otherwise; 5 ms scan;
+no first-touch filter; low-power after 15 s). This panel **never reports release**: the touch thread (100 Hz, direct i2c)
+uses a 90 ms no-report timeout plus a press-edge latch so short taps register. Calibration (6-term affine, `tcal`) lives
+in the config; SYSTEM has the calibrate button. Injected taps (`tap` message) go through the same path.
+
+## 8. Known limits
+- Single A7 core, software rendering and JPEG decode: keep mirrors <= 15 fps at 800x480, the map at 1-3 fps.
+- 253 MB RAM, no swap; the app uses ~40 MB.
+- The SoC passes 65-70 C in a warm room; a toast warns at 75 C. No fan.
+- No browser, no WebGL, no video decoder used: anything "web" must be rendered elsewhere and sent as pictures.
+- NOR writes need the verify-and-retry dance (see section 3). Plain `reboot` can hang; use `reboot -f` after WiFi down.
+- The GT911 kernel driver is unusable; the app owns the i2c bus for touch.
+- 2.4 GHz WiFi is slow on this radio; prefer 5 GHz, the display's own AP, or the USB NCM link (Linux hosts).
+
+## 9. Open items (first = what Benjamin asked for next)
+1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
+   rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send
+   1600x720 (or 1600x704, MCU-aligned) frames and `mirror_set_output(1600,720)` in `view_gps.c`'s `map_apply`.
+2. Touch on the map (pan/zoom back to the renderer through the mirror TOUCH messages; `touch:false` in its hello today).
+3. BIMO view: needs the BIMO Pi's agent (`clients/linux/bimo_agent.py`) deployed; SSH key access to that Pi
+   (192.168.1.175 / Tailscale 100.81.177.23) was never set up from this PC.
+4. H.264 through the V833's Cedar decoder would lift the mirror frame rate; untouched.
+5. The hub log view could use scroll; `empty_ip` on the MIRROR view's empty state sometimes shows blank after the
+   tab row was added (cosmetic).
+
+## 10. Where things live
+- This repo (`V833-display`): `firmware/` (sources, `build.sh`, `lv_conf.h`, `overlay/` = the files written to the jffs2
+  overlay, prebuilt `bimo` + `bimo.dbg`), `deploy/` (scripts + stock partition images), `clients/`, `docs/`, `tools/`
+  (S100 charger probe etc.), `re/` + `parts/` + `photos/` (reverse engineering notes), `V833_board_notes.md`, `boot_log.txt`.
+  Not in git: `build/` (toolchain + LVGL, 1.2 GB), `firmware/obj/`. Other projects that shared the folder (GIGA sketches,
+  roadscout_esp32, ospree) are not part of this hand-off.
+- On deckhub (`~/bimo/`): deck_agent.py, deck_map.py, bimo-mirror.py, bimo_uinput.py, bimohub.py, bimo_agent.py,
+  radar_agent.py, obs_bridge.py (same files as `clients/linux/`), `tiles/` cache, `.map_external`, `.display_host`.
+- Secrets: none in the repo. The house WiFi password is only in the display's `/etc/bimo.conf`; the deck token in
+  `~/.config/deckd/api.token` on deckhub; the display's AP password is the default in `sysmon.c`.

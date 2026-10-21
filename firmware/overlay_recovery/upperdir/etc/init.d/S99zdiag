@@ -1,0 +1,55 @@
+#!/bin/sh
+# BIMO hook v2: bring up the ADB FunctionFS gadget ourselves (stock never starts adbd),
+# bind the UDC, and report the result to the bootlogo partition (mtdblock6) for FEL readback.
+G=/sys/kernel/config/usb_gadget/g1
+UDC=5100000.udc-controller
+(
+  /bin/sleep 20
+  # 1. configfs
+  [ -d /sys/kernel/config/usb_gadget ] || /bin/mount -t configfs none /sys/kernel/config 2>/dev/null
+  # 2. build gadget
+  /bin/mkdir -p "$G" 2>/dev/null
+  echo 0x18d1 > "$G/idVendor" 2>/dev/null
+  echo 0xd002 > "$G/idProduct" 2>/dev/null
+  echo 0x0100 > "$G/bcdDevice" 2>/dev/null
+  echo 0x0200 > "$G/bcdUSB" 2>/dev/null
+  /bin/mkdir -p "$G/strings/0x409" 2>/dev/null
+  echo "Allwinner" > "$G/strings/0x409/manufacturer" 2>/dev/null
+  echo "BIMO-V833" > "$G/strings/0x409/product" 2>/dev/null
+  echo "bimo0001"  > "$G/strings/0x409/serialnumber" 2>/dev/null
+  /bin/mkdir -p "$G/functions/ffs.adb" 2>/dev/null
+  /bin/mkdir -p "$G/configs/c.1/strings/0x409" 2>/dev/null
+  echo "adb" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null
+  echo 0x80 > "$G/configs/c.1/bmAttributes" 2>/dev/null
+  echo 500  > "$G/configs/c.1/MaxPower" 2>/dev/null
+  [ -e "$G/configs/c.1/ffs.adb" ] || /bin/ln -s "$G/functions/ffs.adb" "$G/configs/c.1/ffs.adb" 2>/dev/null
+  # 3. functionfs + adbd (adbd writes the ffs descriptors on ep0)
+  /bin/mkdir -p /dev/usb-ffs/adb 2>/dev/null
+  /bin/mount -t functionfs adb /dev/usb-ffs/adb 2>/dev/null
+  /bin/adbd &
+  /bin/sleep 4
+  # 4. bind UDC -> asserts the pull-up, enumerates
+  echo "$UDC" > "$G/UDC" 2>/dev/null
+  /bin/sleep 3
+  # 5. report
+  OUT=/tmp/bimo_diag.txt
+  {
+    echo "=== BIMO-DIAG v2 ==="
+    /bin/date 2>&1
+    echo "## gadget tree"; /bin/ls -R "$G" 2>&1 | head -40
+    echo "## UDC=[$(/bin/cat $G/UDC 2>&1)]"
+    echo "## functionfs mount"; /bin/cat /proc/mounts 2>&1 | /bin/grep -iE 'functionfs|configfs'
+    echo "## adbd proc"; /bin/ps 2>&1 | /bin/grep -iE 'adbd' | /bin/grep -v grep
+    echo "## otg_role=[$(/bin/cat /sys/devices/platform/soc/usbc0/otg_role 2>&1)]"
+    echo "## dmesg"; /bin/dmesg 2>&1 | /bin/grep -iE 'gadget|composite|adb|configured|ffs|udc|enumerat|reset|high.speed|full.speed' | tail -40
+    echo "=== END ==="
+  } > "$OUT" 2>&1
+  /bin/dd if="$OUT" of=/dev/mtdblock6 bs=4096 conv=sync 2>/dev/null
+  /bin/sync
+  # 6. keep it bound in case something unbinds it
+  while true; do
+    [ -z "$(/bin/cat $G/UDC 2>/dev/null)" ] && echo "$UDC" > "$G/UDC" 2>/dev/null
+    /bin/sleep 5
+  done
+) &
+exit 0

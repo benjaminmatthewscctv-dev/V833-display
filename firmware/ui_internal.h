@@ -1,0 +1,71 @@
+/* ui_internal.h - shared between ui.c (shell) and the view_*.c files. */
+#ifndef BIMO_UI_INTERNAL_H
+#define BIMO_UI_INTERNAL_H
+#include "bimo.h"
+#include "camera.h"
+#include "net.h"
+#include "mirror.h"
+#include "hub.h"
+#include "sysmon.h"
+#include "audio.h"
+#include "sdcard.h"
+
+/* shell geometry */
+#define TOP_H     52
+#define RAIL_W    152
+#define CONTENT_X (RAIL_W + 8)
+#define CONTENT_Y (TOP_H + 8)
+#define CONTENT_W (UI_W - CONTENT_X - 16)   /* 1464 */
+#define CONTENT_H (UI_H - CONTENT_Y - 12)   /* 648 */
+
+/* camera engines (owned by main.c) */
+#define FRONT_W 800
+#define FRONT_H 450
+#define REAR_W  440
+#define REAR_H  248
+extern cam_t *g_front, *g_rear;
+
+/* cached state refreshed by ui.c once per second (views read these) */
+extern sysinfo_t    g_sys;
+extern net_status_t g_net;
+
+/* each view: build into its container, tick (called every ~66 ms while
+ * visible, plus once right after it becomes visible), and an optional
+ * slow tick (1 s, always) */
+typedef struct {
+    const char *name;
+    const char *icon;
+    void (*build)(lv_obj_t *cont);
+    void (*tick)(void);          /* fast, only while visible */
+    void (*slow)(void);          /* 1 Hz, always */
+    void (*shown)(int visible);  /* visibility change */
+} view_def_t;
+
+extern lv_obj_t *g_views[V_COUNT];
+
+void view_deck_build(lv_obj_t *c);     void view_deck_tick(void);   void view_deck_slow(void);
+void view_mirror_build(lv_obj_t *c);   void view_mirror_tick(void); void view_mirror_shown(int v);
+void view_cams_build(lv_obj_t *c);     void view_cams_tick(void);   void view_cams_shown(int v);
+void view_radar_build(lv_obj_t *c);    void view_radar_tick(void);  void view_radar_slow(void);
+void view_gps_build(lv_obj_t *c);      void view_gps_tick(void);    void view_gps_slow(void);   void view_gps_shown(int v);
+int  gps_speed_mph(void);              /* view_gps.c: live speed from the chosen source, -1 when no fix */
+void view_hub_build_bimo(lv_obj_t *c); void view_hub_build_deck(lv_obj_t *c); void view_hub_build_studio(lv_obj_t *c);
+void view_hub_tick(void);
+void view_system_build(lv_obj_t *c);   void view_system_tick(void); void view_system_slow(void);
+
+/* shell services */
+void ui_fullscreen(int on);            /* hide rail + top bar (mirror / cams) */
+int  ui_is_fullscreen(void);
+int  cam_has_signal(cam_t *c);
+void cam_blit_fit(const uint32_t *src, int sw, int sh, uint32_t *dst, int dw, int dh);
+void ui_keyboard_attach(lv_obj_t *textarea);   /* on-screen keyboard for a textarea */
+void ui_radar_test(void);
+void ui_snapshot(int rear);            /* camera frame -> /mnt/sd/bimo/snapshots */
+void cams_takeover_check(void);        /* view_cams.c: rear AV signal -> fullscreen rear */
+
+/* helpers */
+const char *fmt_uptime(uint32_t s, char *b, int n);
+const char *fmt_age(uint32_t ms_ago, char *b, int n);
+lv_color_t  color_by_name(const char *n, lv_color_t def);
+
+#endif
