@@ -233,7 +233,7 @@ def main():
                 "step": str(n.get("step_text") or "")[:71], "dist": str(n.get("step_dist") or "")[:15], "remaining": str(n.get("remaining") or "")[:15],
                 "eta": str(n.get("eta") or "")[:15], "where": str(w.get("text") or "")[:63] if isinstance(w, dict) else ""}
 
-    prev = None; last_gps = {}; last_gps_t = {}; last_slow = 0; last_nav = None; last_nav_t = 0
+    prev = None; last_gps = {}; last_gps_t = {}; last_slow = 0; last_nav = None; last_nav_t = 0; road_t = [0.0]; road_err = [0.0]
     while True:
         now = time.time()
         # ---- GPS at 2 Hz: every receiver, only when it changed
@@ -251,6 +251,16 @@ def main():
         try:
             n = http_json(args.hub + "/nav", timeout=2); m = nav_message(n)
             if m != last_nav or now - last_nav_t > 10: last_nav = m; last_nav_t = now; hub.send(m)
+            if now - road_t[0] > 5:                                   # the road ahead for the display's map column: limit, speed, cameras / readers / reports
+                road_t[0] = now
+                try:
+                    a = http_json(args.hub + "/gev/alerts", timeout=6)
+                    rd = a.get("road") or {}
+                    items = sorted([i for i in (a.get("items") or []) if isinstance(i, dict) and i.get("m") is not None], key=lambda i: i.get("m") or 0)[:8]
+                    hub.send({"t": "road", "name": str(rd.get("name") or "")[:46], "limit": int(rd.get("limit_mph") or 0), "mph": int(a.get("mph") if a.get("mph") is not None else -1),
+                              "over": bool(a.get("over")), "items": [{"k": str(i.get("kind") or "")[:11], "m": int(i.get("m") or 0), "t": str(i.get("title") or i.get("text") or "")[:54]} for i in items]})
+                except Exception as e:  # noqa
+                    if now - road_err[0] > 120: road_err[0] = now; hub.log("road: %s" % str(e)[:80], "warn")
         except Exception:
             pass
 

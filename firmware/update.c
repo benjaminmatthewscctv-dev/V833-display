@@ -16,6 +16,7 @@
 #include "update.h"
 #include "camera.h"
 #include "audio.h"
+#include "mirror.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,6 +183,11 @@ static void *client_thread(void *a)
             else usleep(20000);
         }
         close(efd); reply(fd, "DONE %d events", n); goto done;
+    }
+    if (!strcmp(cmd, "map")) {                 /* the mirror / map sources: received fps, bitrate, decode time */
+        mirror_src_t ms[6]; int n = mirror_sources(ms, 6);
+        for (int i = 0; i < n; i++) reply(fd, "SRC %s role=%s %dx%d fps=%d.%d kbps=%d dec_ms=%d frames=%u", ms[i].name, ms[i].role, ms[i].src_w, ms[i].src_h, ms[i].fps_x10 / 10, ms[i].fps_x10 % 10, ms[i].kbps, ms[i].dec_ms, ms[i].frames);
+        reply(fd, "DONE %d sources", n); goto done;
     }
     if (!strcmp(cmd, "audio")) {               /* audio routing diagnostics: jack detection, route, the codec's controls */
         char b[300]; audio_jack_info(b, sizeof b); reply(fd, "AUDIO %s stream=%d", b, audio_stream_active());

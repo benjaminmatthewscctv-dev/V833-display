@@ -94,6 +94,14 @@ typedef struct {
     uint32_t ms;
 } nav_t;
 
+/* {"t":"road","name":"US 231","limit":50,"mph":45,"over":false,"items":[{"k":"alpr|event|detection|report|camera","m":1241,"t":"Avigilon"}]}
+ * from the deck (deck_agent.py <- the cyberdeck app's /gev/alerts): the road's posted limit and what is ahead, nearest first */
+#define HUB_ROAD_N 8
+typedef struct { char kind[12]; int m; char text[56]; } road_item_t;
+typedef struct { char name[48]; int limit, mph, over, n; road_item_t it[HUB_ROAD_N]; uint32_t ms; } road_t;
+void hub_road(road_t *out);
+uint32_t hub_road_gen(void);
+
 /* one position source (a node can publish several: the deck publishes its receivers, the phone its fused fix) */
 #define HUB_MAX_GPS 6
 typedef struct {

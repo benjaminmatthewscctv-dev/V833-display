@@ -22,6 +22,8 @@ static lv_obj_t *nav_dest, *nav_step, *nav_dist, *nav_rem, *nav_ta, *btn_go, *bt
 #define MAP_W 960                            /* the deck renders 960x640 (JPEG MCU multiples) and it is blitted 1:1 */
 #define MAP_H 640
 static lv_obj_t *panel_m, *panel_r, *map_cv, *map_empty, *map_nav, *map_nav_step, *map_nav_sub, *btn_map, *btn_details, *btn_full, *exit_full;
+#define SIDE_W 312                           /* the column beside the full-screen map: next turn, speed, what is ahead */
+static lv_obj_t *side, *side_step, *side_dist, *side_eta, *side_speed, *side_limit, *side_road, *side_row[6]; static uint32_t side_road_gen = 0, side_nav_gen = 0;
 static int map_mode = 0, map_prev_active = -1, map_bound = 0, map_built = 0, map_cw = MAP_W, map_ch = MAP_H; static uint32_t map_seq = 0;
 static uint32_t seen_gen = 0, last_paint = 0;
 static int compass_cx, compass_cy;
@@ -78,11 +80,55 @@ static void stop_cb(lv_event_t *e)
 }
 /* MAP mode geometry: full screen (gps_full: the rail and the top bar go away, 1600x720, the deck renders that size) or the
  * 960x640 panel beside the readout. Only called once the view is built and shown (ui_fullscreen touches the shell). */
+static const char *kind_word(const char *k)
+{
+    if (!strcmp(k, "alpr")) return "PLATE READER";
+    if (!strcmp(k, "camera") || !strcmp(k, "speed")) return "SPEED CAMERA";
+    if (!strcmp(k, "detection")) return "RADAR";
+    if (!strcmp(k, "report")) return "REPORTED";
+    if (!strcmp(k, "event")) return "TRAFFIC";
+    if (!strcmp(k, "police")) return "POLICE";
+    if (!strcmp(k, "crash")) return "CRASH";
+    if (!strcmp(k, "hazard")) return "HAZARD";
+    if (!strcmp(k, "emergency")) return "EMERGENCY";
+    return k;
+}
+static void side_refresh(void)
+{
+    if (!side || lv_obj_has_flag(side, LV_OBJ_FLAG_HIDDEN)) return;
+    uint32_t ng = hub_nav_gen(), rg = hub_road_gen();
+    if (ng == side_nav_gen && rg == side_road_gen) return;
+    side_nav_gen = ng; side_road_gen = rg;
+    nav_t nv; hub_nav(&nv);
+    if (nv.active) {
+        lv_label_set_text(side_dist, nv.dist[0] ? nv.dist : "");
+        lv_label_set_text(side_step, nv.step[0] && strcmp(nv.step, "--") ? nv.step : "waiting for a fix");
+        lv_label_set_text_fmt(side_eta, "%s left  ·  ETA %s\n%s", nv.remaining, nv.eta, nv.dest);
+    } else { lv_label_set_text(side_dist, ""); lv_label_set_text(side_step, "no route"); lv_label_set_text(side_eta, ""); }
+    road_t rd; hub_road(&rd);
+    int fresh = rd.ms && tick_ms() - rd.ms < 30000;
+    if (fresh && rd.mph >= 0) lv_label_set_text_fmt(side_speed, "%d mph", rd.mph); else lv_label_set_text(side_speed, "--");
+    lv_obj_set_style_text_color(side_speed, fresh && rd.over ? C_ALERT : C_FG, 0);
+    if (fresh && rd.limit > 0) { lv_label_set_text_fmt(side_limit, "limit %d", rd.limit); lv_obj_set_style_text_color(side_limit, rd.over ? C_ALERT : C_FG2, 0); }
+    else lv_label_set_text(side_limit, "");
+    lv_label_set_text(side_road, fresh ? rd.name : "");
+    int n = fresh ? rd.n : 0;
+    for (int i = 0; i < 6; i++) {
+        if (i < n) {
+            road_item_t *it = &rd.it[i];
+            char dist[16]; if (it->m >= 1609) snprintf(dist, sizeof dist, "%.1f mi", it->m / 1609.34); else snprintf(dist, sizeof dist, "%d ft", (int)(it->m * 3.281));
+            lv_label_set_text_fmt(side_row[i], "%s  %s  %s", dist, kind_word(it->kind), it->text);
+            int warn = !strcmp(it->kind, "police") || !strcmp(it->kind, "emergency") || !strcmp(it->kind, "crash") || !strcmp(it->kind, "detection") || !strcmp(it->kind, "hazard");
+            lv_obj_set_style_text_color(side_row[i], warn ? C_ALERT : !strcmp(it->kind, "alpr") ? C_WARN : C_FG2, 0);
+        } else lv_label_set_text(side_row[i], i == 0 && fresh ? "nothing reported ahead" : "");
+    }
+    ui_mark_dirty();
+}
 static void map_layout(void)
 {
     int full = map_mode && g_cfg.gps_full;
     if (map_built) ui_fullscreen(full ? 2 : 0);       /* 2: the rail stays, the top bar goes */
-    if (full) { map_cw = UI_W - RAIL_W; map_ch = UI_H; lv_obj_set_pos(map_cv, 0, 0); }
+    if (full) { map_cw = UI_W - RAIL_W - SIDE_W; map_ch = UI_H; lv_obj_set_pos(map_cv, 0, 0); }
     else      { map_cw = MAP_W; map_ch = MAP_H; lv_obj_set_pos(map_cv, MAP_X, 0); }
     lv_obj_set_size(map_cv, map_cw, map_ch);
     lv_obj_set_style_radius(map_cv, full ? 0 : 6, 0);
@@ -90,6 +136,7 @@ static void map_layout(void)
     lv_obj_set_pos(map_nav, (full ? 0 : MAP_X) + 12, map_ch - 70);
     lv_obj_set_pos(btn_full, (full ? 0 : MAP_X) + map_cw - 78, 8);
     lv_obj_set_pos(exit_full, map_cw - 52, 8);
+    if (side) { lv_obj_set_pos(side, map_cw, 0); if (map_mode && full) lv_obj_clear_flag(side, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(side, LV_OBJ_FLAG_HIDDEN); }
     if (map_mode && full) { lv_obj_clear_flag(exit_full, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(btn_full, LV_OBJ_FLAG_HIDDEN); }
     else if (map_mode) { lv_obj_add_flag(exit_full, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(btn_full, LV_OBJ_FLAG_HIDDEN); }
     else { lv_obj_add_flag(exit_full, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(btn_full, LV_OBJ_FLAG_HIDDEN); }
@@ -191,6 +238,23 @@ void view_gps_build(lv_obj_t *c)
     lv_obj_add_event_cb(btn_full, full_cb, LV_EVENT_CLICKED, NULL); lv_obj_add_flag(btn_full, LV_OBJ_FLAG_HIDDEN);
     exit_full = ui_button(c, LV_SYMBOL_CLOSE, 44, 36, C_ALERT); lv_obj_set_style_bg_opa(exit_full, LV_OPA_60, 0);
     lv_obj_add_event_cb(exit_full, exit_full_cb, LV_EVENT_CLICKED, NULL); lv_obj_add_flag(exit_full, LV_OBJ_FLAG_HIDDEN);
+    /* the column beside the full-screen map */
+    side = ui_panel(c, SIDE_W, UI_H); lv_obj_set_pos(side, UI_W - RAIL_W - SIDE_W, 0);
+    lv_obj_set_style_pad_all(side, 12, 0); lv_obj_set_style_radius(side, 0, 0); lv_obj_clear_flag(side, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *cap = ui_caption(side, "NEXT"); lv_obj_align(cap, LV_ALIGN_TOP_LEFT, 0, 0);
+    side_dist = ui_label(side, "", F_XL, C_ACCENT); lv_obj_align(side_dist, LV_ALIGN_TOP_LEFT, 0, 18);
+    side_step = ui_label(side, "no route", F_MD, C_FG); lv_obj_set_width(side_step, SIDE_W - 24); lv_label_set_long_mode(side_step, LV_LABEL_LONG_WRAP); lv_obj_align(side_step, LV_ALIGN_TOP_LEFT, 0, 62);
+    side_eta = ui_label(side, "", F_XS, C_FG2); lv_obj_set_width(side_eta, SIDE_W - 24); lv_label_set_long_mode(side_eta, LV_LABEL_LONG_DOT); lv_obj_align(side_eta, LV_ALIGN_TOP_LEFT, 0, 150);
+    cap = ui_caption(side, "SPEED"); lv_obj_align(cap, LV_ALIGN_TOP_LEFT, 0, 184);
+    side_speed = ui_label(side, "--", F_XL, C_FG); lv_obj_align(side_speed, LV_ALIGN_TOP_LEFT, 0, 202);
+    side_limit = ui_label(side, "", F_MD, C_FG2); lv_obj_align(side_limit, LV_ALIGN_TOP_LEFT, 120, 214);
+    side_road = ui_label(side, "", F_XS, C_MUTED); lv_obj_set_width(side_road, SIDE_W - 24); lv_label_set_long_mode(side_road, LV_LABEL_LONG_DOT); lv_obj_align(side_road, LV_ALIGN_TOP_LEFT, 0, 250);
+    cap = ui_caption(side, "AHEAD"); lv_obj_align(cap, LV_ALIGN_TOP_LEFT, 0, 284);
+    for (int i = 0; i < 6; i++) {
+        side_row[i] = ui_label(side, "", F_SM, C_FG2); lv_obj_set_width(side_row[i], SIDE_W - 24); lv_label_set_long_mode(side_row[i], LV_LABEL_LONG_DOT);
+        lv_obj_align(side_row[i], LV_ALIGN_TOP_LEFT, 0, 304 + i * 30);
+    }
+    lv_obj_add_flag(side, LV_OBJ_FLAG_HIDDEN);
 
     /* ---- middle: compass + limit */
     lv_obj_t *M = ui_panel(c, 486, CONTENT_H); lv_obj_set_pos(M, 494, 0); panel_m = M;
@@ -317,7 +381,7 @@ static void paint(void)
         if (nv.active) {
             lv_label_set_text_fmt(map_nav_step, "%s  %s", nv.dist[0] ? nv.dist : "", nv.step[0] && strcmp(nv.step, "--") ? nv.step : "waiting for a fix");
             lv_label_set_text_fmt(map_nav_sub, "to %s  ·  %s left  ·  ETA %s", nv.dest, nv.remaining, nv.eta);
-            lv_obj_clear_flag(map_nav, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(map_nav);
+            if (map_mode && g_cfg.gps_full) lv_obj_add_flag(map_nav, LV_OBJ_FLAG_HIDDEN); else { lv_obj_clear_flag(map_nav, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(map_nav); }
         } else lv_obj_add_flag(map_nav, LV_OBJ_FLAG_HIDDEN);
     }
     if (nv.active) {
@@ -356,6 +420,7 @@ static void paint(void)
 
 void view_gps_tick(void)
 {
+    side_refresh();
     if (map_mode) {
         static int had = -2; int ms = mirror_map_source();
         if (ms != had) { had = ms; map_apply(); }

@@ -122,6 +122,9 @@ static void node_log(node_t *n, const char *lvl, const char *msg)
     n->c.loghead = (n->c.loghead + 1) % HUB_LOG_N; if (n->c.nlog < HUB_LOG_N) n->c.nlog++;
 }
 
+static road_t road; static uint32_t road_gen_v = 0;
+void hub_road(road_t *out) { pthread_mutex_lock(&mx); *out = road; pthread_mutex_unlock(&mx); }
+uint32_t hub_road_gen(void) { return road_gen_v; }
 static hub_chat_t chat[HUB_CHAT_N]; static int chat_n = 0, chat_head = 0; static uint32_t chat_gen_v = 0;
 static void chat_push(const char *who, const char *text)     /* caller holds mx */
 {
@@ -265,6 +268,24 @@ static void handle_line(node_t *n, char *line, int len)
     } else if (!strcmp(t, "audio")) {          /* {"t":"audio","out":0|1|2}: 0 auto (jack), 1 speaker, 2 line-out (the car) */
         int o = json_int(&d, json_get(&d, 0, "out"), -1);
         if (o >= 0 && o <= 2) { g_cfg.audio_out = o; cfg_save(); blog("hub: audio out -> %d (%s)", o, n->c.name); }
+    } else if (!strcmp(t, "road")) {           /* the road ahead: limit + items (see hub.h) */
+        memset(&road, 0, sizeof road);
+        json_str(&d, json_get(&d, 0, "name"), road.name, sizeof road.name);
+        road.limit = json_int(&d, json_get(&d, 0, "limit"), 0); road.mph = json_int(&d, json_get(&d, 0, "mph"), -1);
+        road.over = json_bool(&d, json_get(&d, 0, "over"), 0);
+        int arr = json_get(&d, 0, "items");
+        if (arr >= 0 && d.tok[arr].type == JT_ARR) {
+            int cnt = d.tok[arr].size, k = arr + 1;
+            for (int i = 0; i < cnt && road.n < HUB_ROAD_N; i++) {
+                road_item_t *it = &road.it[road.n];
+                json_str(&d, json_get(&d, k, "k"), it->kind, sizeof it->kind);
+                it->m = json_int(&d, json_get(&d, k, "m"), 0);
+                json_str(&d, json_get(&d, k, "t"), it->text, sizeof it->text);
+                if (it->kind[0]) road.n++;
+                k = json_skip(&d, k);
+            }
+        }
+        road.ms = tick_ms(); road_gen_v++;
     } else if (!strcmp(t, "chat")) {           /* {"t":"chat","who":"owner|bimo","text":"..."}: the BIMO conversation */
         char who[8], text[240]; json_str(&d, json_get(&d, 0, "who"), who, sizeof who); json_str(&d, json_get(&d, 0, "text"), text, sizeof text);
         if (text[0]) chat_push(who[0] ? who : "bimo", text);
