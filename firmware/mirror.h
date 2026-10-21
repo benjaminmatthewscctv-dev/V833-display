@@ -42,7 +42,8 @@ typedef struct {
 } mirror_src_t;
 
 void mirror_init(int max_w, int max_h);          /* allocates buffers for the largest output */
-void mirror_set_output(int w, int h);            /* current canvas size (<= max) */
+void mirror_set_output(int w, int h);            /* current canvas size (<= max); the active framed source gets an ACK with it */
+void mirror_announce_output(void);               /* re-send that ACK (after the active source changed) */
 void mirror_set_enabled(int on);                 /* decode only while the view is visible */
 int  mirror_sources(mirror_src_t *out, int max); /* connected sources, newest last */
 int  mirror_active(void);                        /* active source id, -1 none */

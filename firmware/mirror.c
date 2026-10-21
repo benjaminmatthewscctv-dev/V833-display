@@ -349,12 +349,23 @@ void mirror_init(int max_w, int max_h)
     for (int i = 0; i < 3; i++) { obuf[i] = calloc((size_t)MAXW * MAXH, 4); }
     pthread_t th; pthread_create(&th, NULL, listen_thread, NULL); pthread_detach(th);
 }
+static src_t *active_src(void);
 void mirror_set_output(int w, int h)
 {
     if (w > MAXW) w = MAXW; if (h > MAXH) h = MAXH;
+    int changed = 0;
     pthread_mutex_lock(&omx);
-    if (w != OW || h != OH) { OW = w; OH = h; o_cur = -1; o_seq++; }
+    if (w != OW || h != OH) { OW = w; OH = h; o_cur = -1; o_seq++; changed = 1; }
     pthread_mutex_unlock(&omx);
+    if (changed) mirror_announce_output();
+}
+/* the active framed source learns the current output size (the deck's map renderer re-sizes its page to it) */
+void mirror_announce_output(void)
+{
+    src_t *s = active_src(); if (!s || !s->pub.framed) return;
+    char ack[160];
+    snprintf(ack, sizeof ack, "{\"t\":\"ack\",\"w\":%d,\"h\":%d,\"name\":\"%s\",\"ver\":\"%s\"}", OW, OH, g_cfg.hostname, BIMO_VERSION);
+    src_tx(s, 6, ack);
 }
 void mirror_set_enabled(int on) { enabled = on; }
 void mirror_set_fill(int fill) { fill_mode = fill; }
@@ -377,7 +388,7 @@ int mirror_map_source(void)
     pthread_mutex_unlock(&mx);
     return id;
 }
-void mirror_set_active(int id) { active_id = id; list_gen++; }
+void mirror_set_active(int id) { active_id = id; list_gen++; mirror_announce_output(); }
 uint32_t mirror_gen(void) { return list_gen; }
 uint32_t *mirror_frame(uint32_t *seq, int *x0, int *y0, int *iw, int *ih)
 {

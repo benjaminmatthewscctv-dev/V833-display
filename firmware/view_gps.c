@@ -21,8 +21,8 @@ static lv_obj_t *nav_dest, *nav_step, *nav_dist, *nav_rem, *nav_ta, *btn_go, *bt
 #define MAP_X 494
 #define MAP_W 960                            /* the deck renders 960x640 (JPEG MCU multiples) and it is blitted 1:1 */
 #define MAP_H 640
-static lv_obj_t *panel_m, *panel_r, *map_cv, *map_empty, *map_nav, *map_nav_step, *map_nav_sub, *btn_map, *btn_details;
-static int map_mode = 0, map_prev_active = -1, map_bound = 0; static uint32_t map_seq = 0;
+static lv_obj_t *panel_m, *panel_r, *map_cv, *map_empty, *map_nav, *map_nav_step, *map_nav_sub, *btn_map, *btn_details, *btn_full, *exit_full;
+static int map_mode = 0, map_prev_active = -1, map_bound = 0, map_built = 0, map_cw = MAP_W, map_ch = MAP_H; static uint32_t map_seq = 0;
 static uint32_t seen_gen = 0, last_paint = 0;
 static int compass_cx, compass_cy;
 
@@ -76,13 +76,33 @@ static void stop_cb(lv_event_t *e)
     (void)e; hub_client_t dn; if (hub_client_by_role("deck", &dn) != 0) return;
     hub_send_ctrl(dn.id, "nav_stop", 1); ui_toast("NAVIGATE", "stopping", C_INFO);
 }
+/* MAP mode geometry: full screen (gps_full: the rail and the top bar go away, 1600x720, the deck renders that size) or the
+ * 960x640 panel beside the readout. Only called once the view is built and shown (ui_fullscreen touches the shell). */
+static void map_layout(void)
+{
+    int full = map_mode && g_cfg.gps_full;
+    if (map_built) ui_fullscreen(full);
+    if (full) { map_cw = UI_W; map_ch = UI_H; lv_obj_set_pos(map_cv, 0, 0); }
+    else      { map_cw = MAP_W; map_ch = MAP_H; lv_obj_set_pos(map_cv, MAP_X, 0); }
+    lv_obj_set_size(map_cv, map_cw, map_ch);
+    lv_obj_set_style_radius(map_cv, full ? 0 : 6, 0);
+    lv_obj_set_pos(map_empty, (full ? 0 : MAP_X) + (map_cw - 520) / 2, (map_ch - 120) / 2);
+    lv_obj_set_pos(map_nav, (full ? 0 : MAP_X) + 12, map_ch - 70);
+    lv_obj_set_pos(btn_full, (full ? 0 : MAP_X) + map_cw - 78, 8);
+    lv_obj_set_pos(exit_full, map_cw - 52, 8);
+    if (map_mode && full) { lv_obj_clear_flag(exit_full, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(btn_full, LV_OBJ_FLAG_HIDDEN); }
+    else if (map_mode) { lv_obj_add_flag(exit_full, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(btn_full, LV_OBJ_FLAG_HIDDEN); }
+    else { lv_obj_add_flag(exit_full, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(btn_full, LV_OBJ_FLAG_HIDDEN); }
+    lv_obj_move_foreground(map_nav); lv_obj_move_foreground(btn_full); lv_obj_move_foreground(exit_full);
+}
 static void map_apply(void)
 {
     int ms = mirror_map_source();
+    map_layout();
     if (map_mode) {
         lv_obj_add_flag(panel_m, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(panel_r, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(map_cv, LV_OBJ_FLAG_HIDDEN);
-        if (ms >= 0) { lv_obj_add_flag(map_empty, LV_OBJ_FLAG_HIDDEN); if (mirror_active() != ms) { map_prev_active = mirror_active(); mirror_set_active(ms); } mirror_set_output(MAP_W, MAP_H); mirror_set_fill(0); }
+        if (ms >= 0) { lv_obj_add_flag(map_empty, LV_OBJ_FLAG_HIDDEN); if (mirror_active() != ms) { map_prev_active = mirror_active(); mirror_set_active(ms); } mirror_set_output(map_cw, map_ch); mirror_set_fill(0); }
         else { lv_obj_clear_flag(map_empty, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(map_empty); }
         lv_obj_add_state(btn_map, LV_STATE_CHECKED); lv_obj_clear_state(btn_details, LV_STATE_CHECKED);
     } else {
@@ -93,10 +113,12 @@ static void map_apply(void)
     }
     map_seq = 0; seen_gen = 0; ui_mark_dirty();
 }
+static void full_cb(lv_event_t *e) { (void)e; g_cfg.gps_full = 1; cfg_save(); map_apply(); }
+static void exit_full_cb(lv_event_t *e) { (void)e; g_cfg.gps_full = 0; cfg_save(); map_apply(); }
 static void map_cb(lv_event_t *e) { map_mode = (int)(intptr_t)lv_event_get_user_data(e); if (g_cfg.gps_map != map_mode) { g_cfg.gps_map = map_mode; cfg_save(); } map_apply(); }
 void view_gps_shown(int visible)
 {
-    if (visible) { map_mode = g_cfg.gps_map; map_apply(); }
+    if (visible) { map_built = 1; map_mode = g_cfg.gps_map; map_apply(); }
     else { int ms = mirror_map_source(); if (ms >= 0 && mirror_active() == ms) mirror_set_active(map_prev_active); }
 }
 static void set_needle(double deg, int has)
@@ -164,6 +186,11 @@ void view_gps_build(lv_obj_t *c)
     lv_obj_set_style_border_color(map_nav, C_ACCENT, 0); lv_obj_set_style_border_width(map_nav, 1, 0); lv_obj_set_style_border_side(map_nav, LV_BORDER_SIDE_LEFT, 0);
     map_nav_step = ui_label(map_nav, "", F_MD, C_FG); lv_obj_set_width(map_nav_step, 444); lv_label_set_long_mode(map_nav_step, LV_LABEL_LONG_DOT);
     map_nav_sub = ui_label(map_nav, "", F_XS, C_FG2); lv_obj_add_flag(map_nav, LV_OBJ_FLAG_HIDDEN);
+    /* FULL (map fills the screen) and X (back to the map beside the readout) float over the map */
+    btn_full = ui_button(c, "FULL", 70, 32, C_ACCENT); lv_obj_set_style_bg_opa(btn_full, LV_OPA_70, 0);
+    lv_obj_add_event_cb(btn_full, full_cb, LV_EVENT_CLICKED, NULL); lv_obj_add_flag(btn_full, LV_OBJ_FLAG_HIDDEN);
+    exit_full = ui_button(c, LV_SYMBOL_CLOSE, 44, 36, C_ALERT); lv_obj_set_style_bg_opa(exit_full, LV_OPA_60, 0);
+    lv_obj_add_event_cb(exit_full, exit_full_cb, LV_EVENT_CLICKED, NULL); lv_obj_add_flag(exit_full, LV_OBJ_FLAG_HIDDEN);
 
     /* ---- middle: compass + limit */
     lv_obj_t *M = ui_panel(c, 486, CONTENT_H); lv_obj_set_pos(M, 494, 0); panel_m = M;
@@ -334,7 +361,7 @@ void view_gps_tick(void)
         if (ms != had) { had = ms; map_apply(); }
         if (ms >= 0) {
             uint32_t seq; int x0, y0, iw, ih; uint32_t *b = mirror_frame(&seq, &x0, &y0, &iw, &ih);
-            if (b && seq != map_seq) { map_seq = seq; lv_canvas_set_buffer(map_cv, b, MAP_W, MAP_H, LV_COLOR_FORMAT_XRGB8888); lv_obj_invalidate(map_cv); ui_mark_dirty(); }
+            if (b && seq != map_seq) { map_seq = seq; lv_canvas_set_buffer(map_cv, b, map_cw, map_ch, LV_COLOR_FORMAT_XRGB8888); lv_obj_invalidate(map_cv); ui_mark_dirty(); }
         }
     }
     uint32_t now = tick_ms(), gen = hub_gps_gen();
