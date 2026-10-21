@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 static lv_obj_t *tabs[4], *pages[4];
+static lv_obj_t *aout_btn[3];
 static lv_obj_t *mode_btn[3], *ta_ap_ssid, *ta_ap_pass, *ta_sta_ssid, *ta_sta_pass, *sw_usb, *lbl_net_phase, *kv_ip, *kv_mac, *kv_usb, *scan_list;
 static lv_obj_t *sl_bright, *sl_vol, *sw_take, *sw_touch, *sw_tone, *sw_fill, *sw_sens;
 static lv_obj_t *kv_bssid, *kv_ver, *kv_up, *kv_mem, *kv_cpu, *kv_build, *kv_touch, *kv_sd, *log_lbl, *chart;
@@ -76,6 +77,14 @@ static void sw_cb(lv_event_t *e)
         ui_toast("TOUCH SENSITIVITY", b, r == 0 ? C_OK : C_ALERT);
     }
     cfg_save();
+}
+static void aout_cb(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    g_cfg.audio_out = i; cfg_save();
+    for (int k = 0; k < 3; k++) { if (k == i) lv_obj_add_state(aout_btn[k], LV_STATE_CHECKED); else lv_obj_clear_state(aout_btn[k], LV_STATE_CHECKED); }
+    audio_pattern("ok");
+    ui_toast("AUDIO OUTPUT", i == 0 ? "auto: the car line-out while the cyberdeck is on the hub, else the speaker" : i == 1 ? "speaker only" : "3.5 mm line-out only (the car)", C_INFO);
 }
 static void restart_cb(lv_event_t *e) { (void)e; blog("ui: restart requested"); cfg_save(); exit(3); }
 /* bring wifi down first: a plain 'reboot' hung the board once while bcmdhd/hostapd
@@ -285,6 +294,14 @@ void view_system_build(lv_obj_t *c)
     sw_touch = sw(d1, "Forward touches to the mirrored device", g_cfg.mirror_touch);
     sw_fill = sw(d1, "Mirror: fill the screen (crop) instead of fit (letterbox)", g_cfg.mirror_fit);
     sw_tone = sw(d1, "Audible radar alerts", g_cfg.radar_tone);
+    ui_caption(d1, "AUDIO OUTPUT  (BIMO's voice, phone media, alerts)");
+    lv_obj_t *arow = ui_flex_row(d1, 620, 40, 8);
+    static const char *an[3] = { "AUTO", "SPEAKER", "CAR 3.5 mm" };
+    for (int i = 0; i < 3; i++) {
+        aout_btn[i] = ui_toggle(arow, an[i], 180, 40, C_ACCENT);
+        if (g_cfg.audio_out == i) lv_obj_add_state(aout_btn[i], LV_STATE_CHECKED);
+        lv_obj_add_event_cb(aout_btn[i], aout_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
     lv_obj_t *d2 = ui_flex_col(p, 700, 360, 10); lv_obj_set_pos(d2, 700, 0);
     ui_caption(d2, "TOUCH");
     sw_sens = sw(d2, "High touch sensitivity (lower GT911 thresholds)", g_cfg.touch_hi_sens);

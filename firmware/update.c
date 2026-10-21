@@ -27,6 +27,9 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <linux/input.h>
+#include <sys/mount.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -153,6 +156,32 @@ static void *client_thread(void *a)
         kv(line, "n", v, sizeof v); int n = atoi(v); if (n <= 0) n = 40; if (n > blog_count()) n = blog_count();
         for (int i = n - 1; i >= 0; i--) { const char *l = blog_line(i); if (l) reply(fd, "%s", l); }
         reply(fd, "DONE %d lines", n); goto done;
+    }
+    if (!strcmp(cmd, "gpio") || !strcmp(cmd, "cat") || !strcmp(cmd, "ls")) {   /* read-only looks at the board (jack-detect hunting) */
+        char path[200]; kv(line, "path", path, sizeof path);
+        if (!strcmp(cmd, "gpio")) { if (access("/sys/kernel/debug/gpio", R_OK) != 0) mount("none", "/sys/kernel/debug", "debugfs", 0, NULL); strcpy(path, "/sys/kernel/debug/gpio"); }
+        if (!path[0] || strstr(path, "..")) { reply(fd, "ERR path= required"); goto done; }
+        if (!strcmp(cmd, "ls")) {
+            DIR *dd = opendir(path); if (!dd) { reply(fd, "ERR cannot open %s (%d)", path, errno); goto done; }
+            struct dirent *de; int n = 0; while ((de = readdir(dd)) && n < 300) { reply(fd, "%s", de->d_name); n++; } closedir(dd);
+            reply(fd, "DONE %d entries", n); goto done;
+        }
+        FILE *f = fopen(path, "r"); if (!f) { reply(fd, "ERR cannot read %s (%d)", path, errno); goto done; }
+        char ol[300]; int n = 0; while (fgets(ol, sizeof ol, f) && n < 400) { ol[strcspn(ol, "\r\n")] = 0; reply(fd, "%s", ol); n++; } fclose(f);
+        reply(fd, "DONE %d lines", n); goto done;
+    }
+    if (!strcmp(cmd, "ev")) {                  /* read-only: input events from /dev/input/eventN for ms milliseconds (jack-detect hunting) */
+        char path[64], v[16]; kv(line, "path", path, sizeof path); kv(line, "ms", v, sizeof v); int ms = atoi(v); if (ms <= 0) ms = 3000; if (ms > 20000) ms = 20000;
+        int efd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); if (efd < 0) { reply(fd, "ERR cannot open %s (%d)", path, errno); goto done; }
+        unsigned long sw[(SW_MAX + 1) / (8 * sizeof(unsigned long)) + 1]; memset(sw, 0, sizeof sw);
+        if (ioctl(efd, EVIOCGSW(sizeof sw), sw) >= 0) reply(fd, "SW state bits %lx", sw[0]);
+        uint32_t t0 = tick_ms(); int n = 0;
+        while (tick_ms() - t0 < (uint32_t)ms && n < 200) {
+            struct input_event e; int r = (int)read(efd, &e, sizeof e);
+            if (r == (int)sizeof e) { reply(fd, "EV t=%u type=%u code=%u value=%d", tick_ms() - t0, e.type, e.code, e.value); n++; }
+            else usleep(20000);
+        }
+        close(efd); reply(fd, "DONE %d events", n); goto done;
     }
     if (!strcmp(cmd, "audio")) {               /* audio routing diagnostics: jack detection, route, the codec's controls */
         char b[300]; audio_jack_info(b, sizeof b); reply(fd, "AUDIO %s stream=%d", b, audio_stream_active());

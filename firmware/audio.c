@@ -171,6 +171,8 @@ void audio_mic_close(int fd) { if (fd >= 0) { ioctl(fd, SNDRV_PCM_IOCTL_DROP); c
 #include <dirent.h>
 #include <poll.h>
 static int jack_fd = -1, jack_bit = -1, jack_state = 0, jack_known = 0;
+static volatile int audio_route_hint = 0;      /* AUTO without a jack switch: 1 = assume the car (the deck is on the hub) */
+void audio_set_route_hint(int in_car) { audio_route_hint = in_car ? 1 : 0; }
 static char jack_dev[64] = "", jack_name[64] = "";
 static const char *jack_sys = NULL;
 static void jack_probe(void)
@@ -212,7 +214,7 @@ int audio_jack(void) { return jack_known ? jack_state : -1; }
 void audio_jack_info(char *out, int n)
 {
     snprintf(out, n, "jack=%s%s%s state=%d route=%s cfg=%d", jack_fd >= 0 ? jack_dev : jack_sys ? jack_sys : "none", jack_fd >= 0 ? ":" : "", jack_fd >= 0 ? jack_name : "",
-             audio_jack(), g_cfg.audio_out == 1 ? "speaker" : g_cfg.audio_out == 2 ? "lineout" : jack_state ? "auto:lineout" : "auto:speaker", g_cfg.audio_out);
+             audio_jack(), g_cfg.audio_out == 1 ? "speaker" : g_cfg.audio_out == 2 ? "lineout" : (jack_known ? jack_state : audio_route_hint) ? "auto:lineout" : "auto:speaker", g_cfg.audio_out);
 }
 /* every mixer control of the codec (card 0) with its first value: diagnostics for the routing work */
 int audio_codec_controls(char *out, int n)
@@ -250,7 +252,11 @@ static int sinks_open(sink_t *sk)
     for (int i = 0; i < NSINK; i++) sk[i].fd = -1;
     /* auto (0): the car's AUX lead in the 3.5 mm jack -> line-out only; otherwise the speaker. Two outputs at once
      * run on two clocks and drift into underruns (crackle), so it is always one or the other. */
-    int want_line = g_cfg.audio_out == 2 || (g_cfg.audio_out == 0 && jack_state);
+    /* no jack detection exists on this board (no switch device, no GPIO or ADC moves with the plug - checked 2026-10-21),
+     * so AUTO means: the car line-out while the cyberdeck is on the hub (the display is in the car with it), the speaker
+     * otherwise. SPEAKER / CAR on the SYSTEM page, or the phone app, override it. */
+    int in_car = jack_known ? jack_state : audio_route_hint;
+    int want_line = g_cfg.audio_out == 2 || (g_cfg.audio_out == 0 && in_car);
     int want_spk = !want_line;
     if (want_spk) {
         int fd = pcm_open_dev("/dev/snd/pcmC1D0p", RATE, 1);
@@ -430,7 +436,7 @@ static void *stream_thread(void *a)
             out[i * CH] = (int16_t)v; out[i * CH + 1] = (int16_t)v;
         }
         pthread_mutex_lock(&qmx); tone_mix(out, PERIOD); pthread_mutex_unlock(&qmx);
-        { static int last_jack = -2; int j = g_cfg.audio_out == 0 ? jack_state : -1;
+        { static int last_jack = -2; int j = g_cfg.audio_out == 0 ? (jack_known ? jack_state : audio_route_hint) : -1 - g_cfg.audio_out;
           if (last_jack != -2 && j != last_jack) { sinks_close(sk); nsk = sinks_open(sk); blog("audio: stream -> %s", nsk ? sk[0].name : "nothing"); if (!nsk) break; }
           last_jack = j; }
         if (sinks_write(sk, out) < 0) { blog("audio: stream: pcm write failed"); break; }

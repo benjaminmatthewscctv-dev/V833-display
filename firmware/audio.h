@@ -12,6 +12,7 @@ void audio_pattern(const char *name);         /* "radar_k", "radar_ka", "laser",
 int  audio_busy(void);
 void audio_stream_start(void);               /* TCP PORT_AUDIO: raw S16LE mono 16 kHz in -> speaker (audio.c) */
 int  audio_stream_active(void);
+void audio_set_route_hint(int in_car);        /* AUTO without jack detection: 1 while the deck is on the hub */
 int  audio_jack(void);                        /* 3.5 mm jack: 1 plugged, 0 out, -1 unknown (no detection on this board) */
 void audio_jack_info(char *out, int n);
 int  audio_codec_controls(char *out, int n);  /* "name=value|..." of the codec's mixer controls (diagnostics) */

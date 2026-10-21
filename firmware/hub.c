@@ -153,6 +153,7 @@ static void handle_line(node_t *n, char *line, int len)
         char b[32];
         json_str(&d, json_get(&d, 0, "name"), b, sizeof b); if (b[0]) strncpy(n->c.name, b, 31);
         json_str(&d, json_get(&d, 0, "role"), b, sizeof b); if (b[0]) strncpy(n->c.role, b, 15);
+        if (!strcmp(n->c.role, "deck")) { extern void audio_set_route_hint(int); audio_set_route_hint(1); }   /* AUTO audio: the car */
         json_str(&d, json_get(&d, 0, "ver"), b, sizeof b); strncpy(n->c.ver, b, 15);
         blog("hub: hello %s role=%s ver=%s", n->c.name, n->c.role, n->c.ver);
         push_event(n->c.name, "Node online", n->c.role, "info");
@@ -261,6 +262,9 @@ static void handle_line(node_t *n, char *line, int len)
         node_send(n, "{\"t\":\"pong\"}");
     } else if (!strcmp(t, "view")) {           /* remote view switch: {"t":"view","name":"radar"} */
         json_str(&d, json_get(&d, 0, "name"), pending_view, sizeof pending_view);
+    } else if (!strcmp(t, "audio")) {          /* {"t":"audio","out":0|1|2}: 0 auto (jack), 1 speaker, 2 line-out (the car) */
+        int o = json_int(&d, json_get(&d, 0, "out"), -1);
+        if (o >= 0 && o <= 2) { g_cfg.audio_out = o; cfg_save(); blog("hub: audio out -> %d (%s)", o, n->c.name); }
     } else if (!strcmp(t, "chat")) {           /* {"t":"chat","who":"owner|bimo","text":"..."}: the BIMO conversation */
         char who[8], text[240]; json_str(&d, json_get(&d, 0, "who"), who, sizeof who); json_str(&d, json_get(&d, 0, "text"), text, sizeof text);
         if (text[0]) chat_push(who[0] ? who : "bimo", text);
@@ -293,6 +297,7 @@ static void *node_thread(void *arg)
         }
     }
     blog("hub: %s disconnected", n->c.name);
+    if (!strcmp(n->c.role, "deck")) { extern void audio_set_route_hint(int); audio_set_route_hint(0); }
     pthread_mutex_lock(&mx);
     push_event(n->c.name, "Node offline", n->c.role, "warn");
     if (!strcmp(n->c.role, "radar")) { radar.alert = 0; radar.gen++; }
