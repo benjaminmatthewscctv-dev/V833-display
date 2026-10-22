@@ -31,6 +31,7 @@
 #include <dirent.h>
 #include <linux/input.h>
 #include <sys/mount.h>
+#include <sys/klog.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -183,6 +184,29 @@ static void *client_thread(void *a)
             else usleep(20000);
         }
         close(efd); reply(fd, "DONE %d events", n); goto done;
+    }
+    if (!strcmp(cmd, "set")) {                 /* cmd=set key=hostname value=Nav : a /etc/bimo.conf setting, saved */
+        char key2[32], val[80]; kv(line, "name", key2, sizeof key2); kv(line, "value", val, sizeof val);
+        if (!strcmp(key2, "hostname")) { strncpy(g_cfg.hostname, val, 31); g_cfg.hostname[31] = 0; }
+        else if (!strcmp(key2, "audio_out")) g_cfg.audio_out = atoi(val);
+        else if (!strcmp(key2, "gps_full")) g_cfg.gps_full = atoi(val);
+        else if (!strcmp(key2, "brightness")) g_cfg.brightness = atoi(val);
+        else if (!strcmp(key2, "radar_tone")) g_cfg.radar_tone = atoi(val);
+        else { reply(fd, "ERR settable: hostname audio_out gps_full brightness radar_tone"); goto done; }
+        cfg_save(); blog("update: set %s=%s", key2, val); reply(fd, "DONE %s=%s", key2, val); goto done;
+    }
+    if (!strcmp(cmd, "dmesg")) {               /* the kernel log ring (read-only) */
+        char *kb = malloc(32768); int n = kb ? klogctl(3, kb, 32767) : -1;
+        if (n < 0) { free(kb); reply(fd, "ERR klogctl (%d)", errno); goto done; }
+        kb[n] = 0; char *q = kb, *e; int lines = 0;
+        while ((e = strchr(q, '\n')) && lines < 400) { *e = 0; reply(fd, "%s", q); q = e + 1; lines++; }
+        free(kb); reply(fd, "DONE %d lines", lines); goto done;
+    }
+    if (!strcmp(cmd, "write")) {               /* cmd=write path=/sys/... text=1 : a sysfs attribute only */
+        char path[200], text[80]; kv(line, "path", path, sizeof path); kv(line, "text", text, sizeof text);
+        if (strncmp(path, "/sys/", 5) || strstr(path, "..")) { reply(fd, "ERR only /sys/ paths"); goto done; }
+        FILE *f = fopen(path, "w"); if (!f) { reply(fd, "ERR cannot open %s (%d)", path, errno); goto done; }
+        int r = fputs(text, f); fclose(f); reply(fd, "DONE wrote %d", r >= 0 ? (int)strlen(text) : -1); goto done;
     }
     if (!strcmp(cmd, "map")) {                 /* the mirror / map sources: received fps, bitrate, decode time */
         mirror_src_t ms[6]; int n = mirror_sources(ms, 6);

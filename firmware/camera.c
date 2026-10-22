@@ -156,26 +156,31 @@ static void sensor_exp_gain(struct cam *c, int exp, int gain)
 }
 static void cam_ae_step(struct cam *c, int fd)
 {
-    int l = c->luma, hi = AE_TARGET + 25, lo = AE_TARGET - 25;
+    int l = c->luma, hi = AE_TARGET + 18, lo = AE_TARGET - 18;
     int ne = c->exp_cur, ng = c->gain_cur;
     if (l <= hi && l >= lo) {
-        /* in band: trade gain for exposure time (less noise) while exposure is under one frame */
+        /* in band: trade gain for exposure time (less noise) while exposure is under one frame, slowly */
         if (c->ae_gain_id && ng > c->gain_min && ne < AE_EXP_CAP) {
-            int ng2 = ng * 80 / 100; if (ng2 < c->gain_min) ng2 = c->gain_min;
+            int ng2 = ng * 92 / 100; if (ng2 < c->gain_min) ng2 = c->gain_min;
             int ne2 = (int)((long long)ne * ng / ng2); if (ne2 > AE_EXP_CAP) ne2 = AE_EXP_CAP;
             sensor_exp_gain(c, ne2, ng2); c->exp_cur = ne2; c->gain_cur = ng2;
         }
         return;
     }
-    if (l > hi) {
-        if (ne > c->exp_min) { ne = ne * (l > 220 ? 50 : 75) / 100; if (ne < c->exp_min) ne = c->exp_min; }
-        else if (c->ae_gain_id && ng > c->gain_min) { ng = ng * 75 / 100; if (ng < c->gain_min) ng = c->gain_min; }
+    /* proportional: the change is a fraction of the error, never more than 10 % per step (a sensor applies a new exposure
+     * one or two frames later; big multiplicative jumps overshoot and the picture pumps bright / dark) */
+    int pct = (AE_TARGET - l) * 100 / (l > 0 ? l : 1);                       /* % change of light needed */
+    if (pct > 10) pct = 10; if (pct < -10) pct = -10;
+    if (l > 235) pct = -20;                                                    /* blown out: a bigger step down is safe */
+    if (pct < 0) {
+        if (ne > c->exp_min) { ne = ne * (100 + pct) / 100; if (ne < c->exp_min) ne = c->exp_min; }
+        else if (c->ae_gain_id && ng > c->gain_min) { ng = ng * (100 + pct) / 100; if (ng < c->gain_min) ng = c->gain_min; }
     } else {
-        if (ne < AE_EXP_CAP) { ne = ne * 130 / 100 + 1; if (ne > AE_EXP_CAP) ne = AE_EXP_CAP; }
-        else if (c->ae_gain_id && ng < c->gain_max) { ng = ng * 130 / 100 + 1; if (ng > c->gain_max) ng = c->gain_max; }
-        else if (ne < c->exp_max) { ne = ne * 130 / 100 + 1; if (ne > c->exp_max) ne = c->exp_max; }
+        if (ne < AE_EXP_CAP) { ne = ne * (100 + pct) / 100 + 1; if (ne > AE_EXP_CAP) ne = AE_EXP_CAP; }
+        else if (c->ae_gain_id && ng < c->gain_max) { ng = ng * (100 + pct) / 100 + 1; if (ng > c->gain_max) ng = c->gain_max; }
+        else if (ne < c->exp_max) { ne = ne * (100 + pct) / 100 + 1; if (ne > c->exp_max) ne = c->exp_max; }
     }
-    if (l > hi && ne == c->exp_cur && ne > c->exp_min) ne--;                 /* integer floor: always make progress */
+    if (pct < 0 && ne == c->exp_cur && ne > c->exp_min) ne--;                 /* integer floor: always make progress */
     if (ne != c->exp_cur || ng != c->gain_cur) sensor_exp_gain(c, ne, ng);
     if (ne != c->exp_cur && c->sd_fd >= 0) { struct v4l2_control cv; cv.id = V4L2_CID_EXPOSURE; cv.value = ne; xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv); }
     if (ng != c->gain_cur && c->sd_fd >= 0) { struct v4l2_control cv; cv.id = V4L2_CID_GAIN; cv.value = ng; xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv); }
@@ -334,7 +339,7 @@ static void *cam_thread(void *arg)
                 c->last_ms = t; c->live = 1;
                 /* luma Schmitt trigger: need >18 to arm, <10 to drop (anti-flicker) */
                 if (c->luma > 18) c->luma_ok = 1; else if (c->luma < 10) c->luma_ok = 0;
-                if (c->ae_exp_id && c->ae_on && (++c->ae_frames % 3) == 0) cam_ae_step(c, fd);
+                if (c->ae_exp_id && c->ae_on && (++c->ae_frames % 6) == 0) cam_ae_step(c, fd);
             }
             xioctl(fd,VIDIOC_QBUF,&buf);   /* always requeue to keep stream flowing */
         }

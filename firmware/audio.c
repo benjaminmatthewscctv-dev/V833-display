@@ -159,6 +159,7 @@ void audio_mic_close(int fd) { if (fd >= 0) { ioctl(fd, SNDRV_PCM_IOCTL_DROP); c
  * SW_LINEOUT_INSERT / SW_JACK_PHYSICAL_INSERT on an event device) on most sunxi boards, or as an Android-style
  * /sys/class/switch/h2w/state. Polled every 500 ms; audio_jack() is what the outputs follow in auto mode. */
 #include <linux/input.h>
+#include <sys/mount.h>
 #ifndef SW_HEADSET_INSERT
 #define SW_HEADSET_INSERT 0x02
 #endif
@@ -209,7 +210,45 @@ static void jack_poll(void)
     if (known && (!jack_known || st != jack_state)) blog("audio: 3.5 mm jack %s", st ? "plugged -> line-out only" : "out -> speaker");
     jack_state = st; jack_known = known;
 }
-static void *jack_thread(void *a) { (void)a; jack_probe(); for (;;) { jack_poll(); usleep(500000); } return NULL; }
+/* jack hunt: while the board's plug detect is unknown, log every input event on event0..3 and every change in the GPIO
+ * debug listing, so a plug / unplug cycle shows which signal moves (read with bimo-update.py --log). */
+static void jack_hunt_init(int *efd)
+{
+    for (int i = 0; i < 4; i++) { char d[32]; snprintf(d, sizeof d, "/dev/input/event%d", i); efd[i] = open(d, O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
+    if (access("/sys/kernel/debug/gpio", R_OK) != 0) mount("none", "/sys/kernel/debug", "debugfs", 0, NULL);
+}
+static void jack_hunt_poll(int *efd, char *last, int lastn)
+{
+    for (int i = 0; i < 4; i++) {
+        if (efd[i] < 0) continue;
+        struct input_event e;
+        while (read(efd[i], &e, sizeof e) == (int)sizeof e) if (e.type != EV_SYN) blog("jack hunt: event%d type=%u code=%u value=%d", i, e.type, e.code, e.value);
+    }
+    FILE *f = fopen("/sys/kernel/debug/gpio", "r");
+    if (f) {
+        char cur[1400]; size_t n = fread(cur, 1, sizeof cur - 1, f); cur[n] = 0; fclose(f);
+        if (last[0] && strcmp(cur, last)) {
+            /* report the lines that differ */
+            char *a = cur, *b = last;
+            while (*a && *b) {
+                char *ae = strchr(a, '\n'), *be = strchr(b, '\n'); if (!ae || !be) break;
+                *ae = 0; *be = 0;
+                if (strcmp(a, b) && strstr(a, "gpio-")) blog("jack hunt: GPIO %s", a);
+                *ae = '\n'; *be = '\n'; a = ae + 1; b = be + 1;
+            }
+        }
+        strncpy(last, cur, lastn - 1); last[lastn - 1] = 0;
+    }
+}
+static void *jack_thread(void *a)
+{
+    (void)a; jack_probe();
+    int efd[4]; static char last[1400] = ""; jack_hunt_init(efd);
+    /* the hunt (2026-10-22): a plug cycle moved nothing - no switch, no GPIO, no ADC event. Left in for a future board revision,
+     * off by default: it logs every touch event otherwise (cfg jack_hunt=1 turns it on). */
+    for (;;) { jack_poll(); if (!jack_known && g_cfg.jack_hunt) jack_hunt_poll(efd, last, sizeof last); usleep(500000); }
+    return NULL;
+}
 int audio_jack(void) { return jack_known ? jack_state : -1; }
 void audio_jack_info(char *out, int n)
 {
