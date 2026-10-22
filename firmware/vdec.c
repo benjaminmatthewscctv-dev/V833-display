@@ -1,0 +1,169 @@
+/* vdec.c - see vdec.h. Protocol as documented in build/vdec/bimo-vdec.c. */
+#include "bimo.h"
+#include "vdec.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+#define HELPER   "/mnt/sd/bimo/vdec/bimo-vdec"
+#define LIBDIR   "/mnt/sd/bimo/vdec"
+#define SOCK     "/tmp/bimo-vdec.sock"
+#define MAGIC    0x31434456u
+#define G2D_CMD_BITBLT_H 0x55
+#define G2D_FMT_ARGB8888 0
+#define G2D_FMT_NV12     0x4d          /* YUV420 UV-interleaved, U first: pinned with firmware/g2dcsc.c on this chip */
+#define G2D_FMT_NV21     0x4c
+enum { T_FRAME = 1, T_RELEASE = 2, T_RESET = 3, T_PICTURE = 10, T_ERROR = 11, T_DROPPED = 12 };
+typedef struct { uint32_t magic, type, len; } hdr_t;
+typedef struct { uint32_t w, h, stride, fmt, bufId, phyY, phyC, left, top, right, bottom; } pic_msg_t;
+typedef struct { int x, y; unsigned int w, h; } g2d_rect_t;
+typedef struct { unsigned int w, h; } g2d_size_t;
+typedef struct { int x, y; } g2d_coor_t;
+typedef struct {
+    int bbuff; unsigned int color; int format; unsigned int laddr[3]; unsigned int haddr[3];
+    unsigned int width, height; unsigned int align[3]; g2d_rect_t clip_rect; g2d_size_t resize; g2d_coor_t coor; unsigned int gamut; unsigned int use_phy_addr;
+} g2d_image_t;
+typedef struct { int flag_h; g2d_image_t src; g2d_image_t dst; } g2d_blt_t;
+
+static int sfd = -1; static pid_t helper = 0;
+static volatile int ready = 0;
+static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+static unsigned frames = 0, fails = 0, drops = 0; static unsigned last_ms = 0, g2d_ms = 0; static char last_err[64] = "";
+
+static int read_all(int fd, void *b, size_t n) { size_t o = 0; while (o < n) { ssize_t r = read(fd, (char *)b + o, n - o); if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; } o += r; } return 0; }
+static int send_all(int fd, const void *b, size_t n) { size_t o = 0; while (o < n) { ssize_t r = send(fd, (const char *)b + o, n - o, MSG_NOSIGNAL); if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; } o += r; } return 0; }
+
+/* a message with an optional fd attached (SCM_RIGHTS) */
+static int recv_msg(int fd, hdr_t *h, void *payload, size_t cap, int *pass_fd)
+{
+    *pass_fd = -1;
+    struct iovec iov = { h, sizeof *h };
+    char cbuf[CMSG_SPACE(sizeof(int))]; struct msghdr m; memset(&m, 0, sizeof m);
+    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
+    ssize_t r = recvmsg(fd, &m, MSG_WAITALL);
+    if (r != (ssize_t)sizeof *h) return -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) memcpy(pass_fd, CMSG_DATA(c), sizeof(int));
+    if (h->magic != MAGIC || h->len > cap) return -1;
+    if (h->len && read_all(fd, payload, h->len) != 0) return -1;
+    return 0;
+}
+
+static void disconnect(void) { if (sfd >= 0) close(sfd); sfd = -1; ready = 0; }
+
+static int spawn_helper(void)
+{
+    if (access(HELPER, X_OK) != 0) return -1;
+    pid_t p = fork();
+    if (p == 0) {
+        setsid(); for (int i = 3; i < 1024; i++) close(i);
+        int nul = open("/dev/null", O_RDONLY); dup2(nul, 0);
+        int lg = open("/tmp/bimo-vdec.log", O_WRONLY | O_CREAT | O_TRUNC, 0644); if (lg >= 0) { dup2(lg, 1); dup2(lg, 2); }
+        setenv("LD_LIBRARY_PATH", LIBDIR, 1);
+        execl(HELPER, "bimo-vdec", "--serve", SOCK, (char *)0);
+        _exit(127);
+    }
+    helper = p; return p > 0 ? 0 : -1;
+}
+
+static int connect_helper(void)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un sa; memset(&sa, 0, sizeof sa); sa.sun_family = AF_UNIX; strncpy(sa.sun_path, SOCK, sizeof sa.sun_path - 1);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(fd); return -1; }
+    struct timeval tv = { 1, 500000 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    sfd = fd; ready = 1; return 0;
+}
+
+static void *start_thread(void *a)
+{
+    (void)a;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (access(HELPER, X_OK) != 0) { if (attempt == 0) blog("vdec: no helper at " HELPER " (software decode)"); sleep(5); continue; }
+        if (spawn_helper() != 0) { blog("vdec: cannot start the helper"); return NULL; }
+        for (int i = 0; i < 40; i++) { usleep(250000); if (connect_helper() == 0) { blog("vdec: hardware decoder helper up (pid %d)", (int)helper); return NULL; } }
+        int st = 0; if (waitpid(helper, &st, WNOHANG) > 0) blog("vdec: helper exited (%d), see /tmp/bimo-vdec.log", WEXITSTATUS(st));
+        sleep(2);
+    }
+    blog("vdec: helper never answered: software decode");
+    return NULL;
+}
+void vdec_start(void) { pthread_t th; pthread_create(&th, NULL, start_thread, NULL); pthread_detach(th); }
+int  vdec_ready(void) { return ready; }
+
+int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long long dst_iommu, int dw, int dh, int fill,
+                   int *x0, int *y0, int *iw, int *ih, int *src_w, int *src_h)
+{
+    if (!ready || disp_g2d_fd() < 0 || !dst_iommu) return -1;
+    pthread_mutex_lock(&mx);
+    uint32_t t0 = tick_ms();
+    hdr_t h = { MAGIC, T_FRAME, (uint32_t)n };
+    if (send_all(sfd, &h, sizeof h) != 0 || send_all(sfd, jpg, n) != 0) { snprintf(last_err, sizeof last_err, "send failed"); disconnect(); fails++; pthread_mutex_unlock(&mx); return -1; }
+    hdr_t rh; char payload[256]; int pfd = -1;
+    if (recv_msg(sfd, &rh, payload, sizeof payload, &pfd) != 0) { snprintf(last_err, sizeof last_err, "no answer"); disconnect(); fails++; pthread_mutex_unlock(&mx); return -1; }
+    if (rh.type != T_PICTURE) {
+        if (rh.type == T_ERROR) { snprintf(last_err, sizeof last_err, "%.*s", (int)(rh.len < 63 ? rh.len : 63), payload); fails++; }
+        else drops++;
+        if (pfd >= 0) close(pfd);
+        pthread_mutex_unlock(&mx); return -1;
+    }
+    pic_msg_t pm; memcpy(&pm, payload, sizeof pm);
+    if (pfd >= 0) close(pfd);                              /* the IOMMU address in the message is what G2D needs */
+    *src_w = (int)(pm.right - pm.left); *src_h = (int)(pm.bottom - pm.top);
+    int sw = *src_w > 0 ? *src_w : (int)pm.w, sh = *src_h > 0 ? *src_h : (int)pm.h;
+    /* fit / fill scaling into dw x dh */
+    int tw, th;
+    if (!fill) { if ((long)sw * dh > (long)sh * dw) { tw = dw; th = (int)((long)sh * dw / sw); } else { th = dh; tw = (int)((long)sw * dh / sh); } }
+    else       { if ((long)sw * dh > (long)sh * dw) { th = dh; tw = (int)((long)sw * dh / sh); } else { tw = dw; th = (int)((long)sh * dw / sw); } }
+    if (tw < 2) tw = 2; if (th < 2) th = 2;
+    int ox = (dw - tw) / 2, oy = (dh - th) / 2;
+    /* the drawn rectangle, clipped to the destination */
+    int cx = ox < 0 ? 0 : ox, cy = oy < 0 ? 0 : oy, cw = ox < 0 ? dw : tw, ch = oy < 0 ? dh : th;
+    /* G2D: NV12 (stride x h, IOMMU) -> ARGB8888 dst; source crop then resize to tw x th, placed at (ox, oy).
+     * A negative origin (fill mode) is expressed as a source crop instead, so the destination rectangle stays inside. */
+    g2d_blt_t b; memset(&b, 0, sizeof b);
+    b.src.format = pm.fmt == 5 ? G2D_FMT_NV21 : G2D_FMT_NV12; b.src.use_phy_addr = 1;
+    b.src.laddr[0] = pm.phyY; b.src.laddr[1] = pm.phyC ? pm.phyC : pm.phyY + pm.stride * pm.h;
+    b.src.width = pm.stride; b.src.height = pm.h;
+    int sx = (int)pm.left, sy = (int)pm.top, scw = sw, sch = sh;
+    if (ox < 0) { int cut = (int)((long)(-ox) * sw / tw); sx += cut; scw -= 2 * cut; }
+    if (oy < 0) { int cut = (int)((long)(-oy) * sh / th); sy += cut; sch -= 2 * cut; }
+    b.src.clip_rect.x = sx; b.src.clip_rect.y = sy; b.src.clip_rect.w = scw; b.src.clip_rect.h = sch;
+    b.dst.format = G2D_FMT_ARGB8888; b.dst.use_phy_addr = 1; b.dst.laddr[0] = (unsigned int)dst_iommu;
+    b.dst.width = dw; b.dst.height = dh;
+    b.dst.clip_rect.x = cx; b.dst.clip_rect.y = cy; b.dst.clip_rect.w = cw; b.dst.clip_rect.h = ch;
+    uint32_t t1 = tick_ms();
+    int r = ioctl(disp_g2d_fd(), G2D_CMD_BITBLT_H, (unsigned long)&b);
+    g2d_ms = tick_ms() - t1;
+    /* give the buffer back to the decoder */
+    uint32_t id = pm.bufId; hdr_t rl = { MAGIC, T_RELEASE, 4 };
+    send_all(sfd, &rl, sizeof rl); send_all(sfd, &id, 4);
+    if (r != 0) { snprintf(last_err, sizeof last_err, "g2d %d", errno); fails++; pthread_mutex_unlock(&mx); return -1; }
+    disp_ion_flush(dst, (unsigned long)dw * dh * 4);         /* G2D wrote through the IOMMU: drop the CPU's stale cache lines */
+    if (cx > 0 || cy > 0 || cw < dw || ch < dh) {           /* letterbox bars (fit mode) */
+        for (int y = 0; y < dh; y++) {
+            if (y < cy || y >= cy + ch) { memset(dst + (size_t)y * dw, 0, (size_t)dw * 4); continue; }
+            if (cx > 0) memset(dst + (size_t)y * dw, 0, (size_t)cx * 4);
+            if (cx + cw < dw) memset(dst + (size_t)y * dw + cx + cw, 0, (size_t)(dw - cx - cw) * 4);
+        }
+    }
+    *x0 = cx; *y0 = cy; *iw = cw; *ih = ch;
+    frames++; last_ms = tick_ms() - t0;
+    pthread_mutex_unlock(&mx);
+    return 0;
+}
+
+void vdec_status(char *out, int n)
+{
+    snprintf(out, n, "helper=%s pid=%d frames=%u fails=%u drops=%u last=%ums g2d=%ums err=%s", ready ? "up" : "down", (int)helper, frames, fails, drops, last_ms, g2d_ms, last_err[0] ? last_err : "-");
+}

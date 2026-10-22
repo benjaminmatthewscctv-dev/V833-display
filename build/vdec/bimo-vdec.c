@@ -1,0 +1,230 @@
+/* bimo-vdec - hardware video decoding for the BIMO / Nav display, as a separate musl-linked helper process
+ * (the firmware is a static glibc binary; Allwinner's codec cores for this chip are musl shared objects).
+ *
+ *   bimo-vdec --test <file.jpg> [count]   decode a JPEG with the video engine `count` times: timing + picture details,
+ *                                         the last picture's NV12 written to /tmp/vdec_out.nv12
+ *   bimo-vdec --serve <socket path>       decode MJPEG frames the firmware sends on a unix socket, hand back each
+ *                                         decoded picture as an ION buffer (fd passed with SCM_RIGHTS) + its
+ *                                         IOMMU addresses; the firmware blits it with G2D and sends a release
+ *
+ * Socket protocol (both directions: 12-byte header then payload):
+ *   u32 magic 'VDC1' (0x31434456 LE), u32 type, u32 len
+ *   firmware -> helper   1 FRAME   <jpeg bytes>          2 RELEASE {u32 bufId}          3 RESET
+ *   helper -> firmware  10 PICTURE {u32 w,h,stride,fmt,bufId,phyY,phyC,left,top,right,bottom} + the buffer fd (SCM_RIGHTS)
+ *                       11 ERROR   <text>                12 DROPPED (frame decoded, nothing to show)
+ * Built by build/vdec/build.sh (zig cc -target arm-linux-musleabihf) against the V833 middleware libcedarc. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <errno.h>
+#include <signal.h>
+#include <sys/time.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <stdarg.h>
+#include "vdecoder.h"
+#include "memoryAdapter.h"
+
+#define MAGIC 0x31434456u
+enum { T_FRAME = 1, T_RELEASE = 2, T_RESET = 3, T_PICTURE = 10, T_ERROR = 11, T_DROPPED = 12 };
+typedef struct { uint32_t magic, type, len; } hdr_t;
+typedef struct { uint32_t w, h, stride, fmt, bufId, phyY, phyC, left, top, right, bottom; } pic_msg_t;
+#define INFLIGHT 4
+
+static long long now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return (long long)tv.tv_sec * 1000000 + tv.tv_usec; }
+static void logline(const char *fmt, ...) { va_list ap; va_start(ap, fmt); fprintf(stderr, "vdec: "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n"); va_end(ap); }
+
+/* ---------------- decoder wrapper ---------------- */
+typedef struct {
+    struct ScMemOpsS *memops;
+    VideoDecoder *dec;
+    int inited, frames, errors;
+    VideoPicture *held[INFLIGHT]; int nheld;
+} vd_t;
+
+static int vd_open(vd_t *v)
+{
+    if (!v->memops) {
+        v->memops = MemAdapterGetOpsS();
+        if (!v->memops || CdcMemOpen(v->memops) != 0) { logline("MemAdapter / ION open failed"); v->memops = NULL; return -1; }
+        AddVDPlugin();
+    }
+    v->dec = CreateVideoDecoder();
+    if (!v->dec) { logline("CreateVideoDecoder failed"); return -1; }
+    VideoStreamInfo si; memset(&si, 0, sizeof si);
+    VConfig cfg; memset(&cfg, 0, sizeof cfg);
+    si.eCodecFormat = VIDEO_CODEC_FORMAT_MJPEG;
+    cfg.eOutputPixelFormat = PIXEL_FORMAT_NV12;
+    cfg.nVbvBufferSize = 1024 * 1024;
+    cfg.nDisplayHoldingFrameBufferNum = INFLIGHT;      /* pictures the firmware may hold while it blits */
+    cfg.memops = v->memops;
+    if (InitializeVideoDecoder(v->dec, &si, &cfg) != 0) { logline("InitializeVideoDecoder failed"); DestroyVideoDecoder(v->dec); v->dec = NULL; return -1; }
+    v->inited = 1; v->nheld = 0;
+    return 0;
+}
+static void vd_close(vd_t *v)
+{
+    if (v->dec) { for (int i = 0; i < v->nheld; i++) ReturnPicture(v->dec, v->held[i]); v->nheld = 0; DestroyVideoDecoder(v->dec); v->dec = NULL; }
+    v->inited = 0;
+}
+static int vd_submit(vd_t *v, const uint8_t *data, int len)
+{
+    char *buf, *ring; int blen, rlen;
+    if (RequestVideoStreamBuffer(v->dec, len, &buf, &blen, &ring, &rlen, 0)) return -1;
+    if (blen + rlen < len) return -1;
+    if (blen >= len) memcpy(buf, data, len); else { memcpy(buf, data, blen); memcpy(ring, data + blen, len - blen); }
+    VideoStreamDataInfo di; memset(&di, 0, sizeof di);
+    di.pData = buf; di.nLength = len; di.bIsFirstPart = 1; di.bIsLastPart = 1;
+    return SubmitVideoStreamData(v->dec, &di, 0) ? -1 : 0;
+}
+/* decode one JPEG; returns the picture (held until vd_release) or NULL; *err set on a decoder error */
+static VideoPicture *vd_decode(vd_t *v, const uint8_t *data, int len, int *err)
+{
+    *err = 0;
+    if (!v->inited && vd_open(v) != 0) { *err = 1; return NULL; }
+    if (v->nheld >= INFLIGHT) { ReturnPicture(v->dec, v->held[0]); memmove(v->held, v->held + 1, sizeof v->held[0] * (INFLIGHT - 1)); v->nheld--; }
+    if (vd_submit(v, data, len) != 0) { *err = 2; return NULL; }
+    int ret = DecodeVideoStream(v->dec, 0, 0, 0, 0);
+    if (ret == VDECODE_RESULT_RESOLUTION_CHANGE) { logline("resolution change: reopening"); vd_close(v); if (vd_open(v) != 0 || vd_submit(v, data, len) != 0) { *err = 3; return NULL; } ret = DecodeVideoStream(v->dec, 0, 0, 0, 0); }
+    if (ret != VDECODE_RESULT_KEYFRAME_DECODED && ret != VDECODE_RESULT_FRAME_DECODED && ret != VDECODE_RESULT_NO_FRAME_BUFFER) { *err = 100 + ret; return NULL; }
+    VideoPicture *pic = RequestPicture(v->dec, 0);
+    if (!pic) return NULL;
+    v->held[v->nheld++] = pic;
+    return pic;
+}
+static void vd_release(vd_t *v, uint32_t bufId)
+{
+    for (int i = 0; i < v->nheld; i++) if ((uint32_t)v->held[i]->nBufId == bufId) {
+        ReturnPicture(v->dec, v->held[i]); memmove(v->held + i, v->held + i + 1, sizeof v->held[0] * (v->nheld - i - 1)); v->nheld--; return;
+    }
+}
+
+/* ---------------- socket helpers ---------------- */
+static int read_all(int fd, void *b, size_t n) { size_t o = 0; while (o < n) { ssize_t r = read(fd, (char *)b + o, n - o); if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; } o += r; } return 0; }
+static int send_msg(int fd, uint32_t type, const void *payload, uint32_t len, int pass_fd)
+{
+    hdr_t h = { MAGIC, type, len };
+    struct iovec iov[2] = { { &h, sizeof h }, { (void *)payload, len } };
+    struct msghdr m; memset(&m, 0, sizeof m); m.msg_iov = iov; m.msg_iovlen = len ? 2 : 1;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    if (pass_fd >= 0) {
+        memset(cbuf, 0, sizeof cbuf); m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m); c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &pass_fd, sizeof(int));
+    }
+    return sendmsg(fd, &m, MSG_NOSIGNAL) < 0 ? -1 : 0;
+}
+static int send_err(int fd, const char *text) { return send_msg(fd, T_ERROR, text, (uint32_t)strlen(text), -1); }
+
+static void session(int fd)
+{
+    vd_t v; memset(&v, 0, sizeof v);
+    uint8_t *frame = malloc(2 * 1024 * 1024); size_t cap = 2 * 1024 * 1024;
+    long long t_report = now_us(); int n_rep = 0; long long us_rep = 0;
+    logline("client connected");
+    for (;;) {
+        hdr_t h;
+        if (read_all(fd, &h, sizeof h) != 0) break;
+        if (h.magic != MAGIC || h.len > 16 * 1024 * 1024) { logline("bad header, closing"); break; }
+        if (h.len > cap) { free(frame); cap = h.len + 65536; frame = malloc(cap); }
+        if (h.len && read_all(fd, frame, h.len) != 0) break;
+        if (h.type == T_FRAME) {
+            long long t0 = now_us(); int err = 0;
+            VideoPicture *pic = vd_decode(&v, frame, (int)h.len, &err);
+            long long dt = now_us() - t0;
+            if (!pic) {
+                if (err) { char b[64]; snprintf(b, sizeof b, "decode error %d", err); send_err(fd, b); v.errors++; if (v.errors % 10 == 1) logline("%s", b); if (err >= 100) { vd_close(&v); } }
+                else send_msg(fd, T_DROPPED, NULL, 0, -1);
+                continue;
+            }
+            pic_msg_t pm = { (uint32_t)pic->nWidth, (uint32_t)pic->nHeight, (uint32_t)pic->nLineStride, (uint32_t)pic->ePixelFormat, (uint32_t)pic->nBufId,
+                             (uint32_t)pic->phyYBufAddr, (uint32_t)pic->phyCBufAddr, (uint32_t)pic->nLeftOffset, (uint32_t)pic->nTopOffset, (uint32_t)pic->nRightOffset, (uint32_t)pic->nBottomOffset };
+            if (send_msg(fd, T_PICTURE, &pm, sizeof pm, pic->nBufFd) != 0) break;
+            v.frames++; n_rep++; us_rep += dt;
+            if (now_us() - t_report > 30000000) { logline("%d frames in 30 s, avg decode %lld us, %d errors, held %d", n_rep, n_rep ? us_rep / n_rep : 0, v.errors, v.nheld); t_report = now_us(); n_rep = 0; us_rep = 0; }
+        } else if (h.type == T_RELEASE && h.len >= 4) {
+            uint32_t id; memcpy(&id, frame, 4); if (v.dec) vd_release(&v, id);
+        } else if (h.type == T_RESET) {
+            vd_close(&v);
+        }
+    }
+    vd_close(&v);
+    if (v.memops) { CdcMemClose(v.memops); v.memops = NULL; }
+    free(frame);
+    logline("client gone after %d frames", v.frames);
+}
+
+static int serve(const char *path)
+{
+    signal(SIGPIPE, SIG_IGN);
+    int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un sa; memset(&sa, 0, sizeof sa); sa.sun_family = AF_UNIX; strncpy(sa.sun_path, path, sizeof sa.sun_path - 1);
+    unlink(path);
+    if (bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(ls, 1) < 0) { logline("bind %s: %s", path, strerror(errno)); return 2; }
+    chmod(path, 0666);
+    logline("serving on %s", path);
+    for (;;) {
+        int fd = accept(ls, NULL, NULL);
+        if (fd < 0) { if (errno == EINTR) continue; break; }
+        session(fd); close(fd);
+    }
+    return 0;
+}
+
+/* ---------------- self test ---------------- */
+static char *read_file(const char *path, int *len)
+{
+    FILE *f = fopen(path, "rb"); if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *b = malloc(n); if (b && fread(b, 1, n, f) != (size_t)n) { free(b); b = NULL; }
+    fclose(f); *len = (int)n; return b;
+}
+static int test(const char *path, int count)
+{
+    int len = 0; char *jpg = read_file(path, &len);
+    if (!jpg) { fprintf(stderr, "cannot read %s\n", path); return 2; }
+    printf("input %s: %d bytes\n", path, len);
+    vd_t v; memset(&v, 0, sizeof v);
+    long long t0 = now_us();
+    if (vd_open(&v) != 0) return 3;
+    printf("decoder open in %lld us\n", now_us() - t0);
+    long long total = 0, best = 1LL << 60; int decoded = 0;
+    for (int i = 0; i < count; i++) {
+        int err = 0; long long t1 = now_us();
+        VideoPicture *pic = vd_decode(&v, (const uint8_t *)jpg, len, &err);
+        long long dt = now_us() - t1;
+        if (!pic) { printf("decode %d: no picture (err %d)\n", i, err); continue; }
+        decoded++; total += dt; if (dt < best) best = dt;
+        if (i == 0 || i == count - 1)
+            printf("picture: fmt=%d %dx%d stride=%d crop=[%d,%d,%d,%d] data0=%p phyY=0x%lx phyC=0x%lx fd=%d bufId=%d size=%d  decode %lld us\n",
+                   pic->ePixelFormat, pic->nWidth, pic->nHeight, pic->nLineStride, pic->nLeftOffset, pic->nTopOffset, pic->nRightOffset, pic->nBottomOffset,
+                   (void *)pic->pData0, (unsigned long)pic->phyYBufAddr, (unsigned long)pic->phyCBufAddr, pic->nBufFd, pic->nBufId, pic->nBufSize, dt);
+        if (i == count - 1 && pic->pData0) {
+            FILE *o = fopen("/tmp/vdec_out.nv12", "wb");
+            if (o) {
+                v.memops->flush_cache(pic->pData0, pic->nLineStride * pic->nHeight);
+                fwrite(pic->pData0, 1, pic->nLineStride * pic->nHeight, o);
+                if (pic->pData1) { v.memops->flush_cache(pic->pData1, pic->nLineStride * pic->nHeight / 2); fwrite(pic->pData1, 1, pic->nLineStride * pic->nHeight / 2, o); }
+                fclose(o); printf("wrote /tmp/vdec_out.nv12 (%dx%d stride %d)\n", pic->nWidth, pic->nHeight, pic->nLineStride);
+            }
+        }
+        vd_release(&v, (uint32_t)pic->nBufId);
+    }
+    if (decoded) printf("RESULT %d/%d decoded, avg %lld us, best %lld us\n", decoded, count, total / decoded, best);
+    else printf("RESULT nothing decoded\n");
+    vd_close(&v); if (v.memops) CdcMemClose(v.memops);
+    free(jpg);
+    return decoded ? 0 : 6;
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IONBF, 0); setvbuf(stderr, NULL, _IONBF, 0);
+    if (argc >= 3 && !strcmp(argv[1], "--test")) return test(argv[2], argc >= 4 ? atoi(argv[3]) : 1);
+    if (argc >= 3 && !strcmp(argv[1], "--serve")) return serve(argv[2]);
+    fprintf(stderr, "usage: bimo-vdec --test <file.jpg> [count] | --serve <socket path>\n");
+    return 1;
+}

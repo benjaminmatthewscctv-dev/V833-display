@@ -240,13 +240,26 @@ static void jack_hunt_poll(int *efd, char *last, int lastn)
         strncpy(last, cur, lastn - 1); last[lastn - 1] = 0;
     }
 }
+/* screen watch: the panel went dark once with the board still up; log the display engine's lcd / backlight state changes */
+static void screen_watch(void)
+{
+    static char last[64] = ""; char cur[64] = "";
+    FILE *f = fopen("/sys/class/disp/disp/attr/sys", "r"); if (!f) return;
+    char line[200];
+    while (fgets(line, sizeof line, f)) { char *p = strstr(line, "lcd output"); if (p) { strncpy(cur, p, 63); cur[63] = 0; cur[strcspn(cur, "\n")] = 0; break; } }
+    fclose(f);
+    if (!cur[0]) strcpy(cur, "no lcd output line");
+    if (last[0] && strcmp(cur, last)) blog("screen: %s", cur);
+    strncpy(last, cur, 63);
+}
 static void *jack_thread(void *a)
 {
     (void)a; jack_probe();
     int efd[4]; static char last[1400] = ""; jack_hunt_init(efd);
     /* the hunt (2026-10-22): a plug cycle moved nothing - no switch, no GPIO, no ADC event. Left in for a future board revision,
      * off by default: it logs every touch event otherwise (cfg jack_hunt=1 turns it on). */
-    for (;;) { jack_poll(); if (!jack_known && g_cfg.jack_hunt) jack_hunt_poll(efd, last, sizeof last); usleep(500000); }
+    int n = 0;
+    for (;;) { jack_poll(); if (!jack_known && g_cfg.jack_hunt) jack_hunt_poll(efd, last, sizeof last); if ((++n % 4) == 0) screen_watch(); usleep(500000); }
     return NULL;
 }
 int audio_jack(void) { return jack_known ? jack_state : -1; }

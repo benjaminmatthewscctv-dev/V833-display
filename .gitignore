@@ -1,5 +1,5 @@
 # toolchain + LVGL source tree (1.2 GB): see docs/HANDOFF.md section 2
-build/
+build/*
 firmware/obj/
 *.o
 # other projects that shared this folder (not part of the display project)
@@ -8,3 +8,6 @@ roadscout_esp32*/
 ospree/
 __pycache__/
 *.pyc
+# the hardware decoder helper sources are tracked; its toolchain / SDK / outputs are not
+!build/vdec/
+build/vdec/out/

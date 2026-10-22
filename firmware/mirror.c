@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 /* mirror.c - see mirror.h */
 #include "mirror.h"
+#include "vdec.h"
 #include "bimo.h"
 #include "json.h"
 #include <stdio.h>
@@ -42,7 +43,7 @@ static volatile uint32_t list_gen = 0;
 
 /* output: triple buffer, canvas sized */
 static int OW, OH;
-static uint32_t *obuf[3];
+static uint32_t *obuf[3]; static unsigned long long obuf_iommu[3];
 static int o_cur = -1, o_writing = -1, o_ui = -1;   /* o_ui: buffer the canvas currently shows */
 static uint32_t o_seq = 0;
 static int o_x0, o_y0, o_iw, o_ih;
@@ -149,6 +150,22 @@ static int decode_frame(src_t *s, const uint8_t *jpg, size_t n)
     static uint8_t *pool; if (!pool) pool = malloc(POOL_SZ);
     JDEC jd; jin_t in = { jpg, n, 0 };
     uint32_t t0 = tick_ms();
+    /* hardware path: the video engine decodes, G2D converts straight into a free output buffer */
+    if (vdec_ready()) {
+        pthread_mutex_lock(&omx); int hcur = o_cur, hui = o_ui; pthread_mutex_unlock(&omx);
+        int hw = 0; while (hw == hcur || hw == hui) hw++;
+        int x0, y0, iw, ih, sw, sh;
+        if (obuf_iommu[hw] && vdec_decode_to(jpg, n, obuf[hw], obuf_iommu[hw], OW, OH, g_cfg.mirror_fit, &x0, &y0, &iw, &ih, &sw, &sh) == 0) {
+            if (s->pub.src_w != sw || s->pub.src_h != sh) blog("mirror: %s frames %dx%d -> canvas %dx%d (hardware)", s->pub.name, sw, sh, OW, OH);
+            s->pub.src_w = sw; s->pub.src_h = sh;
+            o_writing = hw;
+            pthread_mutex_lock(&omx);
+            o_cur = hw; o_seq++; o_x0 = x0; o_y0 = y0; o_iw = iw; o_ih = ih;
+            pthread_mutex_unlock(&omx);
+            s->pub.dec_ms = (int)(tick_ms() - t0);
+            return 0;
+        }
+    }
     JRESULT r = jd_prepare(&jd, jd_in, pool, POOL_SZ, &in);
     if (r != JDR_OK) { blog("mirror: jd_prepare=%d (len %u)", r, (unsigned)n); return -1; }
     if (s->pub.src_w != (int)jd.width || s->pub.src_h != (int)jd.height) blog("mirror: %s frames %ux%u -> canvas %dx%d", s->pub.name, jd.width, jd.height, OW, OH);
@@ -346,7 +363,10 @@ static int MAXW, MAXH;
 void mirror_init(int max_w, int max_h)
 {
     MAXW = max_w; MAXH = max_h; OW = max_w; OH = max_h;
-    for (int i = 0; i < 3; i++) { obuf[i] = calloc((size_t)MAXW * MAXH, 4); }
+    for (int i = 0; i < 3; i++) {
+        /* ION-backed so the G2D engine can write them (hardware JPEG path, vdec.c); plain memory if ION is not there */
+        if (disp_ion_alloc((unsigned long)MAXW * MAXH * 4, &obuf[i], &obuf_iommu[i], NULL) != 0) { obuf[i] = calloc((size_t)MAXW * MAXH, 4); obuf_iommu[i] = 0; }
+    }
     pthread_t th; pthread_create(&th, NULL, listen_thread, NULL); pthread_detach(th);
 }
 static src_t *active_src(void);

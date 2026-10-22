@@ -27,6 +27,7 @@
 #include <pthread.h>
 #include "ui_internal.h"
 #include "update.h"
+#include "vdec.h"
 
 cam_t *g_front, *g_rear;
 volatile int g_dirty = 1;
@@ -94,6 +95,7 @@ static uint32_t *g_rbuf = 0;
 static unsigned long long g_rbuf_iommu = 0;
 static int g_g2dfd = -1;
 static int g_ionfd = -1;
+static int g_cedarfd = -1;
 
 static void ion_flush(void *vaddr, unsigned long len)
 {
@@ -125,13 +127,40 @@ static int ion_disp_init(void)
     int ion = open("/dev/ion", O_RDWR | O_CLOEXEC);
     int cedar = open("/dev/cedar_dev", O_RDWR | O_CLOEXEC);
     if (ion < 0 || cedar < 0) return -1;
-    g_ionfd = ion;
+    g_ionfd = ion; g_cedarfd = cedar;
     unsigned long len = (unsigned long)PW * PH * 4;
     for (int i = 0; i < 2; i++) { int r = ion_alloc_one(ion, cedar, len, &g_ion[i], &g_iommu[i]); if (r) return r; }
     if (ion_alloc_one(ion, cedar, len, &g_rbuf, &g_rbuf_iommu) == 0) g_g2dfd = open("/dev/g2d", O_RDWR | O_CLOEXEC);
     g_dispfd = open("/dev/disp", O_RDWR | O_CLOEXEC);
     return g_dispfd < 0 ? -6 : 0;
 }
+/* ---- for vdec.c / mirror.c: ION buffers the display engine and G2D can address ---- */
+int disp_ion_alloc(unsigned long len, uint32_t **cpu, unsigned long long *iommu, int *fd_out)
+{
+    if (g_ionfd < 0 || g_cedarfd < 0) return -1;
+    struct bb_ion_alloc a; memset(&a, 0, sizeof a);
+    a.len = len; a.align = 4096; a.heap_mask = 5; a.flags = 3;
+    if (ioctl(g_ionfd, 0xc0144900, &a)) return -2;
+    struct bb_ion_fd f; memset(&f, 0, sizeof f); f.handle = a.handle;
+    if (ioctl(g_ionfd, 0xc0084902, &f)) return -3;
+    uint32_t *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, f.fd, 0);
+    if (m == MAP_FAILED) return -4;
+    ioctl(g_cedarfd, 0x206, 0);
+    struct bb_iommu ip; memset(&ip, 0, sizeof ip); ip.fd = f.fd;
+    if (ioctl(g_cedarfd, 0x502, &ip) || !ip.iommu_addr) return -5;
+    *cpu = m; *iommu = ip.iommu_addr; if (fd_out) *fd_out = f.fd; memset(m, 0, len);
+    return 0;
+}
+int disp_ion_import(int fd, unsigned long long *iommu)
+{
+    if (g_cedarfd < 0) return -1;
+    struct bb_iommu ip; memset(&ip, 0, sizeof ip); ip.fd = fd;
+    if (ioctl(g_cedarfd, 0x502, &ip) || !ip.iommu_addr) return -2;
+    *iommu = ip.iommu_addr; return 0;
+}
+void disp_ion_flush(void *cpu, unsigned long len) { ion_flush(cpu, len); }
+int  disp_g2d_fd(void) { return g_g2dfd; }
+
 static void disp_commit(unsigned long long addr)
 {
     unsigned char cfg[224]; memset(cfg, 0, sizeof cfg);
@@ -468,6 +497,7 @@ int main(int argc, char **argv)
     blog("cams: front=%p rear=%p", (void *)g_front, (void *)g_rear);
 
     mirror_init(UI_W, UI_H);
+    vdec_start();
     hub_init();
     update_init();
     net_init();

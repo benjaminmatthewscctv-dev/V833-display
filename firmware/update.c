@@ -17,6 +17,7 @@
 #include "camera.h"
 #include "audio.h"
 #include "sdcard.h"
+#include "vdec.h"
 #include "mirror.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,8 @@
 #include <linux/input.h>
 #include <sys/mount.h>
 #include <sys/klog.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -186,6 +189,59 @@ static void *client_thread(void *a)
         }
         close(efd); reply(fd, "DONE %d events", n); goto done;
     }
+    if (!strcmp(cmd, "put")) {                 /* cmd=put path=/mnt/sd/bimo/vdec/x size=N md5=.. : a file for the decoder helper (SD card or /tmp only) */
+        char path[200], v[40], md5p[40]; kv(line, "path", path, sizeof path); kv(line, "size", v, sizeof v); kv(line, "md5", md5p, sizeof md5p);
+        long size = atol(v);
+        if ((strncmp(path, "/mnt/sd/", 8) && strncmp(path, "/tmp/", 5)) || strstr(path, "..") || size <= 0 || size > 64 * 1024 * 1024) { reply(fd, "ERR put: /mnt/sd/... or /tmp/..., size 1..64 MB"); goto done; }
+        char *slash = strrchr(path, '/'); if (slash && slash != path) { *slash = 0; char mk[220]; snprintf(mk, sizeof mk, "mkdir -p '%s'", path); system(mk); *slash = '/'; }
+        int out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+        if (out < 0) { reply(fd, "ERR cannot write %s (%d)", path, errno); goto done; }
+        static uint8_t pb[16384]; long got = 0;
+        while (got < size) {
+            int want = (int)(size - got < (long)sizeof pb ? size - got : (long)sizeof pb);
+            int r = (int)recv(fd, pb, want, 0);
+            if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
+            if (write(out, pb, r) != r) break;
+            got += r;
+        }
+        fsync(out); close(out);
+        if (got != size) { reply(fd, "ERR received %ld of %ld", got, size); goto done; }
+        if (strlen(md5p) == 32) { char sum[80], c[260]; snprintf(c, sizeof c, "md5sum '%s'", path); sh_out(c, sum, sizeof sum); if (strncmp(sum, md5p, 32)) { reply(fd, "ERR md5 mismatch"); unlink(path); goto done; } }
+        reply(fd, "DONE %s %ld bytes", path, size); goto done;
+    }
+    if (!strcmp(cmd, "vdecstat")) {            /* the hardware decode path: helper state, frames, timings */
+        char b[200]; vdec_status(b, sizeof b); reply(fd, "VDEC %s", b);
+        FILE *lf = fopen("/tmp/bimo-vdec.log", "r"); if (lf) { char ol[200]; int k = 0; while (fgets(ol, sizeof ol, lf) && k < 12) { ol[strcspn(ol, "\r\n")] = 0; reply(fd, "LOG %s", ol); k++; } fclose(lf); }
+        reply(fd, "DONE vdecstat"); goto done;
+    }
+    if (!strcmp(cmd, "vdec")) {                /* run the decoder helper's self-test: /mnt/sd/bimo/vdec/bimo-vdec --test <jpeg on the card> [count] */
+        char img[120], v[12]; kv(line, "img", img, sizeof img); kv(line, "count", v, sizeof v); int count = atoi(v); if (count <= 0) count = 1; if (count > 500) count = 500;
+        if (strncmp(img, "/mnt/sd/", 8) || strstr(img, "..")) { reply(fd, "ERR img= must be on the card"); goto done; }
+        char c[300]; snprintf(c, sizeof c, "LD_LIBRARY_PATH=/mnt/sd/bimo/vdec /mnt/sd/bimo/vdec/bimo-vdec --test '%s' %d 2>&1", img, count);
+        FILE *pp = popen(c, "r"); if (!pp) { reply(fd, "ERR popen"); goto done; }
+        char ol[300]; int n = 0; while (fgets(ol, sizeof ol, pp) && n < 200) { ol[strcspn(ol, "\r\n")] = 0; reply(fd, "%s", ol); n++; }
+        int rc = pclose(pp); reply(fd, "DONE rc=%d", WEXITSTATUS(rc)); goto done;
+    }
+    if (!strcmp(cmd, "ve")) {                  /* video engine probe: /dev/cedar_dev env info, IC version, VE version register */
+        int vfd = open("/dev/cedar_dev", O_RDWR | O_CLOEXEC);
+        if (vfd < 0) { reply(fd, "ERR /dev/cedar_dev (%d)", errno); goto done; }
+        struct { uint32_t phymem_start; int32_t phymem_total_size; uint32_t address_macc; } env; memset(&env, 0, sizeof env);
+        int r1 = ioctl(vfd, 0x101, &env);                                         /* IOCTL_GET_ENV_INFO */
+        reply(fd, "ENV rc=%d phymem_start=0x%08x phymem_total=%d address_macc=0x%08x", r1, env.phymem_start, env.phymem_total_size, env.address_macc);
+        int ic = (int)ioctl(vfd, 0x209, 0); reply(fd, "ICVER rc/val=0x%x (IOCTL_GET_IC_VER)", ic);    /* IOCTL_GET_IC_VER */
+        int rq = (int)ioctl(vfd, 0x206, 0); reply(fd, "ENGINE_REQ rc=%d", rq);                        /* IOCTL_ENGINE_REQ */
+        int en = (int)ioctl(vfd, 0x105, 0); reply(fd, "ENABLE_VE rc=%d", en);                         /* IOCTL_ENABLE_VE */
+        volatile uint32_t *regs = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, vfd, 0);
+        if (regs == MAP_FAILED) reply(fd, "MMAP failed (%d)", errno);
+        else {
+            uint32_t v_f0 = regs[0xf0 / 4], v_e0 = regs[0xe0 / 4], v_e4 = regs[0xe4 / 4], v_00 = regs[0];
+            reply(fd, "REGS 0x00=0x%08x 0xe0=0x%08x 0xe4=0x%08x 0xf0=0x%08x  -> VE version 0x%04x (reg f0 >> 16)", v_00, v_e0, v_e4, v_f0, v_f0 >> 16);
+            munmap((void *)regs, 4096);
+        }
+        ioctl(vfd, 0x106, 0); ioctl(vfd, 0x207, 0);                                /* DISABLE_VE, ENGINE_REL */
+        close(vfd);
+        reply(fd, "DONE ve"); goto done;
+    }
     if (!strcmp(cmd, "sdformat")) {            /* ERASES the SD card: one FAT32 volume over the whole device (same as the SYSTEM page button) */
         char v[8]; kv(line, "confirm", v, sizeof v);
         if (strcmp(v, "yes")) { reply(fd, "ERR add confirm=yes to erase the card"); goto done; }
@@ -298,7 +354,7 @@ static void *listen_thread(void *a)
         struct sockaddr_in ca; socklen_t cl = sizeof ca;
         int fd = accept4(ls, (struct sockaddr *)&ca, &cl, SOCK_CLOEXEC);
         if (fd < 0) { usleep(100000); continue; }
-        blog("update: connection from %s", inet_ntoa(ca.sin_addr));
+        /* (not logged: the diagnostics commands would flood the ring; the update itself logs its own lines) */
         pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 128 * 1024);
         pthread_t th; pthread_create(&th, &at, client_thread, (void *)(intptr_t)fd); pthread_detach(th);
     }

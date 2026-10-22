@@ -215,6 +215,32 @@ in the config; SYSTEM has the calibrate button. Injected taps (`tap` message) go
 - Flash when the display is back: `~/bimo/flash-display.sh` on the Pi (staged build in `~/deck-stage/bimo-firmware/bimo`), or
   `python tools/bimo-update.py --install` from this laptop on the display's network.
 
+## 8e. Hardware JPEG decode (built 2026-10-22, untested on the chip until Benjamin is back)
+
+The map / mirror frames are MJPEG decoded by tjpgd on the one Cortex-A7 (~80 ms per 1136x720 frame = ~4.8 fps, and the
+CPU time starves audio). The V833 has a Cedar video engine (`/dev/cedar_dev`) and a G2D blitter; the stock Tina
+`libVE` says "IC not support" for this chip, but the V833-specific middleware tree (lindenis-v833-softwinner,
+`eyesee-mpp/middleware/sun8iw19p1/media/LIBRARY/libcedarc`, copied to `build/cedarc-sdk/mw/libcedarc`, not committed)
+has prebuilt musl cores for it (libVE, libvideoengine, libawmjpegplus, libawh264). The firmware is static glibc, so
+the decoder runs as a separate musl helper:
+
+- `build/vdec/bimo-vdec.c` + `build.sh` (zig cc, `build/tc/zig`, target arm-linux-musleabihf, `time64_shim.c` for the
+  device's musl 1.1): builds libcdc_base/libMemAdapter/libvdecoder from the SDK source and the helper. `--test <jpg> [n]`
+  times n decodes and writes `/tmp/vdec_out.nv12`; `--serve /tmp/bimo-vdec.sock` is the production mode: unix socket,
+  12-byte header `VDC1,type,len`; firmware sends FRAME(1)=jpeg bytes, gets PICTURE(10)={w,h,stride,fmt,bufId,phyY,phyC,
+  crop} with the ION buffer fd attached (SCM_RIGHTS), and answers RELEASE(2)={bufId} once G2D has used it (4 in flight).
+- `firmware/vdec.c`: spawns the helper from `/mnt/sd/bimo/vdec/` (LD_LIBRARY_PATH there, log `/tmp/bimo-vdec.log`),
+  and `vdec_decode_to()` does G2D BITBLT_H NV12 (fmt 0x4d) -> ARGB8888 with scaling straight into a mirror output
+  buffer, which `mirror.c` now allocates from ION (`disp_ion_alloc` in `main.c`, IOMMU address via cedar ioctl 0x502).
+  No helper on the card = the old software path, untouched. `bimo-update.py --vdec-stat` shows helper state / frames /
+  decode and blit times + the helper log.
+- To test: `bash deploy/stage-vdec.sh <display ip>` (puts the 8 files + a test JPEG on the card, runs the self-test
+  through the current firmware's `cmd=vdec`). If the RESULT line shows decodes with sane timing, flash the 1.1.0 build
+  from this tree (`firmware/bimo`), which starts the helper at boot, and watch `--vdec-stat` + `--log`.
+  Things to verify on the hardware: libVE accepting the chip (the Tina one did not), the NV12 G2D format constant,
+  whether `phyY` from the decoder is already an IOMMU address usable by G2D (else import the fd with
+  `disp_ion_import`), and the decoder's crop/stride for odd-sized frames.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send
@@ -222,7 +248,7 @@ in the config; SYSTEM has the calibrate button. Injected taps (`tap` message) go
 2. Touch on the map (pan/zoom back to the renderer through the mirror TOUCH messages; `touch:false` in its hello today).
 3. BIMO view: needs the BIMO Pi's agent (`clients/linux/bimo_agent.py`) deployed; SSH key access to that Pi
    (192.168.1.175 / Tailscale 100.81.177.23) was never set up from this PC.
-4. H.264 through the V833's Cedar decoder would lift the mirror frame rate; untouched.
+4. H.264 through the V833's Cedar decoder would lift the mirror frame rate further; the MJPEG hardware path is in 8e.
 5. The hub log view could use scroll; `empty_ip` on the MIRROR view's empty state sometimes shows blank after the
    tab row was added (cosmetic).
 
