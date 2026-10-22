@@ -404,7 +404,8 @@ int mirror_map_source(void)
 {
     int id = -1;
     pthread_mutex_lock(&mx);
-    for (int i = 0; i < MAX_SRC; i++) if (srcs[i].used && !strcmp(srcs[i].pub.role, "map")) { id = srcs[i].pub.id; break; }
+    /* the newest map connection wins: the renderer reconnects at each canvas size and the old socket can linger */
+    for (int i = 0; i < MAX_SRC; i++) if (srcs[i].used && !strcmp(srcs[i].pub.role, "map") && srcs[i].pub.id > id) id = srcs[i].pub.id;
     pthread_mutex_unlock(&mx);
     return id;
 }
