@@ -277,6 +277,18 @@ The Pi renderer now captures at 8 fps (`cyberdeck.yaml` display.fps); the displa
   "src 960x640" for a 1136x720 JPEG). `bimo-vdec` now parses each JPEG's SOF and reopens the decoder when the size
   changes. Verified: hello 1136x720, picture 1136x720, canvas 1136x720, no scaling anywhere.
 
+## 8h. The Pi side of a smooth map (2026-10-22 afternoon)
+- The deck's own window (cyberdeck-front) loads the globe from `localhost:4173` while the page is `127.0.0.1:8130`: a
+  different site for chromium, so the globe lives in its own renderer process (~680 MB) and leaving the MAP tab
+  unloads it 8 s later (that process exits, the window stays at ~140 MB and never blocks). Same-process it took the
+  window's thread for over a minute to tear the 3D tiles down. The kiosk renderer for the display never unloads.
+- `display_map.py pause_while_streaming` (default on): the nav_background / nav_pause programs (the CSI dataset
+  builder was pinning a core) yield whenever the display shows the map, not only while a route guides.
+- Both chromiums have loopback debug ports (kiosk 9229 via display_map.py, window 9230 via the systemd drop-in
+  `cyberdeck-front.service.d/debug-port.conf`, which also sets `--js-flags=--expose-gc`); `/tmp/cdp_eval.py PORT JS`
+  on the Pi evaluates page state. WebGL is hardware (ANGLE on V3D 7.1), so the globe's ~5-6 repaints/s parked is
+  the Pi's rendering budget for Google 3D tiles, not a software fallback.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send
