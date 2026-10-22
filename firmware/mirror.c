@@ -400,6 +400,16 @@ int mirror_sources(mirror_src_t *out, int max)
     return n;
 }
 int mirror_active(void) { return active_id; }
+int mirror_dump_output(const char *path, int *w, int *h)
+{
+    pthread_mutex_lock(&omx); int cur = o_cur; int ow = OW, oh = OH; pthread_mutex_unlock(&omx);
+    if (cur < 0 || !obuf[cur]) return -1;
+    FILE *f = fopen(path, "wb"); if (!f) return -2;
+    fprintf(f, "%d %d\n", ow, oh);
+    if (obuf_iommu[cur]) disp_ion_flush(obuf[cur], (unsigned long)ow * oh * 4);
+    for (int y = 0; y < oh; y++) fwrite(obuf[cur] + (size_t)y * ow, 4, (size_t)ow, f);
+    fclose(f); *w = ow; *h = oh; return 0;
+}
 int mirror_map_source(void)
 {
     int id = -1;

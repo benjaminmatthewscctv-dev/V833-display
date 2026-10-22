@@ -99,6 +99,9 @@ typedef struct {
     int   gps_src;          /* GPS view source: 0 auto, 1 deck, 2 phone */
     int   gps_log;          /* 1 = log fixes to the SD card (1 Hz CSV) */
     int   gps_map;          /* GPS view: 1 = MAP (the deck's map stream), 0 = DETAILS */
+    int   vdec_copy;        /* 1 = CPU-copy the decoder's picture into our own ION buffer before the G2D blit (diagnostic / workaround) */
+    int   vdec_settle;      /* ms to wait after the decoder reports a picture before G2D reads it (0 = none) */
+    int   vdec_import;      /* 1 = map the decoder's buffer through our own cedar handle per frame; 0 = use the helper's stable IOMMU address (default) */
     int   vdec_fmt;         /* G2D source format code for the decoder's NV12 pictures (0 = default 0x29); NV21 = fmt-1 */
     int   vdec;             /* 1 = use the video engine + G2D for mirror/map frames when the helper is on the card (default) */
     int   jack_hunt;        /* 1 = log every input event / GPIO change while looking for a 3.5 mm plug signal (diagnostics) */

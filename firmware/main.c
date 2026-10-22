@@ -152,6 +152,31 @@ int disp_ion_alloc(unsigned long len, uint32_t **cpu, unsigned long long *iommu,
     *cpu = m; *iommu = ip.iommu_addr; if (fd_out) *fd_out = f.fd; memset(m, 0, len);
     return 0;
 }
+int disp_ion_buf_alloc(disp_ion_buf_t *b, unsigned long len)
+{
+    memset(b, 0, sizeof *b);
+    if (g_ionfd < 0 || g_cedarfd < 0) return -1;
+    struct bb_ion_alloc a; memset(&a, 0, sizeof a);
+    a.len = len; a.align = 4096; a.heap_mask = 5; a.flags = 3;
+    if (ioctl(g_ionfd, 0xc0144900, &a)) return -2;
+    struct bb_ion_fd f; memset(&f, 0, sizeof f); f.handle = a.handle;
+    if (ioctl(g_ionfd, 0xc0084902, &f)) return -3;
+    uint32_t *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, f.fd, 0);
+    if (m == MAP_FAILED) return -4;
+    struct bb_iommu ip; memset(&ip, 0, sizeof ip); ip.fd = f.fd;
+    if (ioctl(g_cedarfd, 0x502, &ip) || !ip.iommu_addr) return -5;
+    b->cpu = m; b->len = len; b->iommu = ip.iommu_addr; b->fd = f.fd; b->handle = a.handle;
+    return 0;
+}
+void disp_ion_buf_free(disp_ion_buf_t *b)
+{
+    if (!b->cpu) return;
+    struct bb_iommu ip; memset(&ip, 0, sizeof ip); ip.fd = b->fd; ip.iommu_addr = (unsigned int)b->iommu;
+    ioctl(g_cedarfd, 0x503, &ip);
+    munmap(b->cpu, b->len); close(b->fd);
+    struct { int handle; } h = { b->handle }; ioctl(g_ionfd, 0xc0044901, &h);     /* ION_IOC_FREE */
+    memset(b, 0, sizeof *b);
+}
 int disp_ion_import(int fd, unsigned long long *iommu)
 {
     if (g_cedarfd < 0) return -1;

@@ -98,6 +98,10 @@ def main():
     ap.add_argument("--cat", metavar="PATH", help="print a file on the display (read-only)")
     ap.add_argument("--ls", metavar="PATH", help="list a directory on the display")
     ap.add_argument("--put", metavar="LOCAL:REMOTE", help="copy a file to the display (/mnt/sd/... or /tmp/...)")
+    ap.add_argument("--get", metavar="REMOTE:LOCAL", help="fetch a file from the display (/mnt/sd/... or /tmp/...)")
+    ap.add_argument("--g2d-test", metavar="ARGS", help="synthetic NV12 through G2D on the display, e.g. \"sw=1136 sh=720 dw=1136 dh=720\" -> /tmp/g2dtest.argb")
+    ap.add_argument("--vdec-dump", action="store_true", help="dump the next hardware frame on the display (src.nv12 + dst.argb in /tmp)")
+    ap.add_argument("--map-dump", action="store_true", help="write the mirror's current output buffer to /tmp/map.argb on the display")
     ap.add_argument("--vdec-stat", action="store_true", help="hardware decode path status")
     ap.add_argument("--vdec-test", metavar="IMG", help="run the hardware decoder self-test on a JPEG on the display's card")
     ap.add_argument("--count", type=int, default=1)
@@ -120,6 +124,22 @@ def main():
     if a.put:
         src, _, dst = a.put.partition(":"); data = open(src, "rb").read(); md5 = hashlib.md5(data).hexdigest()
         r = talk(host, "BIMOUPD1 key=%s cmd=put path=%s size=%d md5=%s" % (key, dst, len(data), md5), data, timeout=120); sys.exit(0 if r.startswith("DONE") else 1)
+    if a.get:
+        src, _, dst = a.get.partition(":")
+        s = socket.create_connection((host, PORT_UPDATE), timeout=10); s.settimeout(60)
+        s.sendall(("BIMOUPD1 key=%s cmd=get path=%s\n" % (key, src)).encode())
+        buf = b""
+        while True:
+            ch = s.recv(65536)
+            if not ch: break
+            buf += ch
+        s.close()
+        hdr, _, rest = buf.partition(b"\n")
+        if not hdr.startswith(b"DATA "): print("  display: " + buf[:200].decode("utf-8", "replace")); sys.exit(1)
+        n = int(hdr.split()[1]); open(dst, "wb").write(rest[:n]); print("  got %s -> %s (%d bytes)" % (src, dst, n)); sys.exit(0)
+    if a.g2d_test: r = talk(host, "BIMOUPD1 key=%s cmd=g2dtest %s" % (key, a.g2d_test), timeout=20); sys.exit(0 if r.startswith("DONE") else 1)
+    if a.vdec_dump: r = talk(host, "BIMOUPD1 key=%s cmd=vdecdump" % key, timeout=20); sys.exit(0 if r.startswith("DONE") else 1)
+    if a.map_dump: r = talk(host, "BIMOUPD1 key=%s cmd=mapdump" % key, timeout=20); sys.exit(0 if r.startswith("DONE") else 1)
     if a.vdec_stat: r = talk(host, "BIMOUPD1 key=%s cmd=vdecstat" % key, timeout=10); sys.exit(0 if r.startswith("DONE") else 1)
     if a.vdec_test: r = talk(host, "BIMOUPD1 key=%s cmd=vdec img=%s count=%d" % (key, a.vdec_test, a.count), timeout=90); sys.exit(0 if r.startswith("DONE") else 1)
     if a.ve: r = talk(host, "BIMOUPD1 key=%s cmd=ve" % key, timeout=20); sys.exit(0 if r.startswith("DONE") else 1)

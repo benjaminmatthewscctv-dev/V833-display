@@ -211,6 +211,28 @@ static void *client_thread(void *a)
         if (rename(tmpp, path) != 0) { reply(fd, "ERR rename to %s (%d)", path, errno); unlink(tmpp); goto done; }
         reply(fd, "DONE %s %ld bytes", path, size); goto done;
     }
+    if (!strcmp(cmd, "get")) {                 /* cmd=get path=/mnt/sd/... or /tmp/...: "DATA n" then n raw bytes then DONE */
+        char path[200]; kv(line, "path", path, sizeof path);
+        if ((strncmp(path, "/mnt/sd/", 8) && strncmp(path, "/tmp/", 5)) || strstr(path, "..")) { reply(fd, "ERR get: /mnt/sd/... or /tmp/... only"); goto done; }
+        int in = open(path, O_RDONLY | O_CLOEXEC); if (in < 0) { reply(fd, "ERR cannot read %s (%d)", path, errno); goto done; }
+        struct stat st; fstat(in, &st); reply(fd, "DATA %ld", (long)st.st_size);
+        static uint8_t gb[16384]; long left = st.st_size;
+        while (left > 0) { int r = (int)read(in, gb, left < (long)sizeof gb ? (size_t)left : sizeof gb); if (r <= 0) break; if (send(fd, gb, r, MSG_NOSIGNAL) != r) break; left -= r; }
+        close(in); reply(fd, "DONE %s", path); goto done;
+    }
+    if (!strcmp(cmd, "g2dtest")) {             /* cmd=g2dtest sw= sh= dw= dh= : synthetic NV12 through G2D -> /tmp/g2dtest.argb */
+        char v[16]; int g[6] = { 1136, 720, 1136, 720, 0, 0 }; const char *k[6] = { "sw", "sh", "dw", "dh", "pat", "realloc" };
+        for (int i = 0; i < 6; i++) { kv(line, k[i], v, sizeof v); if (v[0]) g[i] = atoi(v); }
+        int r = vdec_g2d_selftest("/tmp/g2dtest.argb", g[0], g[1], g[2], g[3], g[4], g[5]);
+        if (r) reply(fd, "ERR g2dtest %d", r); else reply(fd, "DONE /tmp/g2dtest.argb %dx%d from %dx%d", g[2], g[3], g[0], g[1]); goto done;
+    }
+    if (!strcmp(cmd, "vdecdump")) { vdec_dump_request(); reply(fd, "DONE next hardware frame -> /tmp/src.nv12 + /tmp/dst.argb"); goto done; }
+    if (!strcmp(cmd, "mapdump")) {             /* the mirror's current output buffer -> /tmp/map.argb ("W H
+" + raw XRGB8888); fetch with cmd=get */
+        int w = 0, h = 0; int r = mirror_dump_output("/tmp/map.argb", &w, &h);
+        if (r) reply(fd, "ERR mapdump %d", r); else reply(fd, "DONE /tmp/map.argb %dx%d", w, h);
+        goto done;
+    }
     if (!strcmp(cmd, "vdecstat")) {            /* the hardware decode path: helper state, frames, timings */
         char b[200]; vdec_status(b, sizeof b); reply(fd, "VDEC %s", b);
         FILE *lf = fopen("/tmp/bimo-vdec.log", "r"); if (lf) { char ol[200]; int k = 0; while (fgets(ol, sizeof ol, lf) && k < 12) { ol[strcspn(ol, "\r\n")] = 0; reply(fd, "LOG %s", ol); k++; } fclose(lf); }
@@ -257,8 +279,11 @@ static void *client_thread(void *a)
         else if (!strcmp(key2, "brightness")) g_cfg.brightness = atoi(val);
         else if (!strcmp(key2, "radar_tone")) g_cfg.radar_tone = atoi(val);
         else if (!strcmp(key2, "vdec")) g_cfg.vdec = atoi(val);
+        else if (!strcmp(key2, "vdec_copy")) g_cfg.vdec_copy = atoi(val);
+        else if (!strcmp(key2, "vdec_settle")) g_cfg.vdec_settle = atoi(val);
+        else if (!strcmp(key2, "vdec_import")) { g_cfg.vdec_import = atoi(val); vdec_retry(); }
         else if (!strcmp(key2, "vdec_fmt")) { g_cfg.vdec_fmt = (int)strtol(val, 0, 0); vdec_retry(); }
-        else { reply(fd, "ERR settable: hostname audio_out gps_full brightness radar_tone vdec vdec_fmt"); goto done; }
+        else { reply(fd, "ERR settable: hostname audio_out gps_full brightness radar_tone vdec vdec_fmt vdec_import vdec_settle vdec_copy"); goto done; }
         cfg_save(); blog("update: set %s=%s", key2, val); reply(fd, "DONE %s=%s", key2, val); goto done;
     }
     if (!strcmp(cmd, "dmesg")) {               /* the kernel log ring (read-only) */

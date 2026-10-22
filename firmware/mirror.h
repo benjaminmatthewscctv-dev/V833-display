@@ -52,6 +52,8 @@ int  mirror_map_source(void);                   /* id of a connected 'map' role 
 void mirror_set_fill(int fill);                  /* 0 letterbox-fit, 1 crop-fill */
 /* latest frame: canvas-sized buffer; image placed at (x0,y0) size iw x ih */
 uint32_t *mirror_frame(uint32_t *seq, int *x0, int *y0, int *iw, int *ih);
+int mirror_dump_output(const char *path, int *w, int *h);   /* diagnostics: the current output buffer as "W H
+" + raw pixels */
 void mirror_touch(float nx, float ny, int state);
 void mirror_key(const char *key);
 void mirror_close_active(void);                  /* END button: BYE to a framed client, then close the socket */

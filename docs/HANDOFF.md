@@ -246,6 +246,18 @@ the decoder runs as a separate musl helper:
   30 s, 5 cycles -> until restart); `cfg vdec=0` turns it off. Helper files uploaded as `<name>.new` while it runs are
   adopted at the next start (`put` itself is now temp + rename).
 
+### 8e.1 Colour band (2026-10-22, late morning): G2D reading the decoder's buffer directly
+With G2D reading the decoder's own ION buffer, frames showed a garbled-chroma band over the top ~170 rows (luma right,
+chroma from the wrong place), deterministic for a given frame, unaffected by a settle delay, by mapping the buffer per
+frame through our cedar handle, or by address reuse. Synthetic NV12 from a CPU-filled buffer blits perfectly at the
+same geometry. Workaround that is now the default (`cfg vdec_copy=1`): the firmware mmaps the decoder's dma-buf fd and
+memcpy's the picture into its own ION staging buffer (1-2 ms for 1136x720), G2D reads that. Whole path ~8 ms/frame.
+`vdec_copy=0` goes back to the direct read (clean in some sessions, banded in others; root cause not found).
+Diagnostics kept: `--vdec-dump` (same frame: /tmp/src.nv12 + /tmp/dst.argb + /tmp/last.jpg), `--map-dump`,
+`--g2d-test "sw= sh= dw= dh= pat= realloc="`, `--get REMOTE:LOCAL`, `--set vdec_settle=ms`.
+Note for anyone testing while parked: the renderer only sends a frame when the map changes (hash dedup), so arm a
+dump and wait, or restart deck-display-map on the Pi for a burst of frames.
+
 ## 8f. WHERE TO? on the full-screen map (2026-10-22)
 The map column (`view_gps.c`, `side`) got a search box + GO / STOP under AHEAD: same path as the DETAILS box (cmd
 `nav_go` / ctrl `nav_stop` to the deck -> `/nav/go`, `/nav/stop`). The on-screen keyboard covers the bottom 300 px, so

@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <dirent.h>
 
 #define HELPER   "/mnt/sd/bimo/vdec/bimo-vdec"
@@ -39,6 +40,9 @@ static int sfd = -1; static pid_t helper = 0;
 static volatile int ready = 0;
 static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 static unsigned frames = 0, fails = 0, drops = 0, imports = 0; static unsigned last_ms = 0, g2d_ms = 0; static char last_err[64] = "";
+static volatile int dump_req = 0;   /* cmd=vdecdump: write the next frame's source NV12 + blitted ARGB to /tmp */
+static disp_ion_buf_t cp_src;            /* vdec_copy staging buffer */
+static unsigned copies = 0, copy_ms = 0;
 static int streak = 0, cycles = 0; static uint32_t off_until = 0;    /* backoff: a failing hardware path must never slow the map */
 
 static int read_all(int fd, void *b, size_t n) { size_t o = 0; while (o < n) { ssize_t r = read(fd, (char *)b + o, n - o); if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; } o += r; } return 0; }
@@ -134,9 +138,21 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
     pic_msg_t pm; memcpy(&pm, payload, sizeof pm);
     /* map the decoder's buffer through our own cedar handle (the proven path); its own IOMMU address is the fallback */
     unsigned long long src_iommu = 0; int imported = 0;
-    if (pfd >= 0 && disp_ion_import(pfd, &src_iommu) == 0) { imported = 1; imports++; }
+    if (g_cfg.vdec_import && pfd >= 0 && disp_ion_import(pfd, &src_iommu) == 0) { imported = 1; imports++; }
     else src_iommu = pm.phyY;
     unsigned int ybase = (unsigned int)src_iommu, cbase = ybase + (pm.phyC && pm.phyC > pm.phyY ? pm.phyC - pm.phyY : pm.stride * pm.h);
+    if (g_cfg.vdec_copy && pfd >= 0) {           /* CPU copy of the picture into our own buffer; G2D reads that instead */
+        unsigned long ylen = (unsigned long)pm.stride * pm.h, coff = cbase - ybase, need = ylen + ylen / 2 + 4096;
+        if (cp_src.len < need) { disp_ion_buf_free(&cp_src); disp_ion_buf_alloc(&cp_src, need); }
+        uint8_t *m = cp_src.cpu ? mmap(0, coff + ylen / 2, PROT_READ, MAP_SHARED, pfd, 0) : MAP_FAILED;
+        if (m != MAP_FAILED) {
+            uint32_t tc = tick_ms();
+            memcpy(cp_src.cpu, m, ylen); memcpy((uint8_t *)cp_src.cpu + ylen, m + coff, ylen / 2);
+            munmap(m, coff + ylen / 2);
+            disp_ion_flush(cp_src.cpu, ylen + ylen / 2);
+            ybase = (unsigned int)cp_src.iommu; cbase = ybase + ylen; copy_ms = tick_ms() - tc; copies++;
+        }
+    }
     *src_w = (int)(pm.right - pm.left); *src_h = (int)(pm.bottom - pm.top);
     int sw = *src_w > 0 ? *src_w : (int)pm.w, sh = *src_h > 0 ? *src_h : (int)pm.h;
     /* fit / fill scaling into dw x dh */
@@ -164,9 +180,21 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
     /* write back + drop any CPU cache lines of the destination first (left by software frames / letterbox fills):
      * a flush after the blit would otherwise push those stale lines over what the engine wrote (seen as a garbled top band) */
     disp_ion_flush(dst, (unsigned long)dw * dh * 4);
+    if (g_cfg.vdec_settle > 0) usleep(g_cfg.vdec_settle * 1000);
     uint32_t t1 = tick_ms();
     disp_g2d_lock(); int r = ioctl(disp_g2d_fd(), G2D_CMD_BITBLT_H, (unsigned long)&b); int g2d_errno = errno; disp_g2d_unlock();
     g2d_ms = tick_ms() - t1;
+    if (dump_req && pfd >= 0) {                 /* the same frame from both sides of the engine */
+        dump_req = 0; unsigned long ylen = (unsigned long)pm.stride * pm.h, coff = cbase - ybase, len = coff + ylen / 2;
+        uint8_t *m = mmap(0, len, PROT_READ, MAP_SHARED, pfd, 0);
+        FILE *f = fopen("/tmp/src.nv12", "wb");
+        if (m != MAP_FAILED && f) { fprintf(f, "%u %u %u %lu""\n", pm.stride, pm.h, pm.fmt, coff); fwrite(m, 1, ylen, f); fwrite(m + coff, 1, ylen / 2, f); }
+        if (f) fclose(f); if (m != MAP_FAILED) munmap(m, len);
+        disp_ion_flush(dst, (unsigned long)dw * dh * 4);
+        f = fopen("/tmp/dst.argb", "wb"); if (f) { fprintf(f, "%d %d""\n", dw, dh); fwrite(dst, 4, (size_t)dw * dh, f); fclose(f); }
+        f = fopen("/tmp/last.jpg", "wb"); if (f) { fwrite(jpg, 1, n, f); fclose(f); }
+        blog("vdec: dumped src %ux%u fmt %u coff %lu, dst %dx%d (r=%d)", pm.stride, pm.h, pm.fmt, coff, dw, dh, r);
+    }
     if (imported) disp_ion_unimport(src_iommu, pfd);
     if (pfd >= 0) close(pfd);
     /* give the buffer back to the decoder */
@@ -195,10 +223,42 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
     return 0;
 }
 
+void vdec_dump_request(void) { dump_req = 1; }
+/* diagnostics: a CPU-made NV12 pattern (Y = horizontal ramp, U = vertical ramp, V = 4 bands) through the same G2D job
+ * into a fresh ION buffer, written to path as "W H" + ARGB. Tells a G2D/IOMMU read problem from a decoder one. */
+static disp_ion_buf_t st_src;          /* kept between runs so realloc_src can free + re-allocate (address reuse test) */
+int vdec_g2d_selftest(const char *path, int sw, int sh, int dw, int dh, int pat, int realloc_src)
+{
+    if (disp_g2d_fd() < 0) return -1;
+    uint32_t *dst; unsigned long long di;
+    unsigned long slen = (unsigned long)sw * sh * 3 / 2 + 4096;
+    if (realloc_src || st_src.len != slen) { disp_ion_buf_free(&st_src); if (disp_ion_buf_alloc(&st_src, slen) != 0) return -2; }
+    uint32_t *src = st_src.cpu; unsigned long long si = st_src.iommu;
+    if (disp_ion_alloc((unsigned long)dw * dh * 4, &dst, &di, NULL) != 0) return -3;
+    uint8_t *y = (uint8_t *)src, *uv = y + (size_t)sw * sh;
+    for (int r = 0; r < sh; r++) for (int x = 0; x < sw; x++) y[(size_t)r * sw + x] = (uint8_t)(16 + (x * 220) / sw);
+    for (int r = 0; r < sh / 2; r++) for (int x = 0; x < sw / 2; x++) {
+        int rr = pat ? (sh / 2 - 1 - r) : r;                 /* pattern 1 = pattern 0 upside down */
+        uv[(size_t)r * sw + x * 2] = (uint8_t)(rr * 255 / (sh / 2)); uv[(size_t)r * sw + x * 2 + 1] = (uint8_t)(((rr * 4) / (sh / 2)) * 60 + 40);
+    }
+    disp_ion_flush(src, (unsigned long)sw * sh * 3 / 2);
+    g2d_blt_t b; memset(&b, 0, sizeof b);
+    b.src.format = g_cfg.vdec_fmt ? g_cfg.vdec_fmt : G2D_FMT_NV12; b.src.use_phy_addr = 1;
+    b.src.laddr[0] = (unsigned int)si; b.src.laddr[1] = (unsigned int)si + sw * sh; b.src.width = sw; b.src.height = sh;
+    b.src.clip_rect.w = sw; b.src.clip_rect.h = sh;
+    b.dst.format = G2D_FMT_ARGB8888; b.dst.use_phy_addr = 1; b.dst.laddr[0] = (unsigned int)di; b.dst.width = dw; b.dst.height = dh;
+    b.dst.clip_rect.w = dw; b.dst.clip_rect.h = dh;
+    disp_ion_flush(dst, (unsigned long)dw * dh * 4);
+    disp_g2d_lock(); int r = ioctl(disp_g2d_fd(), G2D_CMD_BITBLT_H, (unsigned long)&b); int e = errno; disp_g2d_unlock();
+    disp_ion_flush(dst, (unsigned long)dw * dh * 4);
+    FILE *f = fopen(path, "wb"); if (f) { fprintf(f, "%d %d""\n", dw, dh); fwrite(dst, 4, (size_t)dw * dh, f); fclose(f); }
+    blog("vdec: g2d selftest %dx%d -> %dx%d pat %d src iommu 0x%llx fd %d r=%d errno=%d", sw, sh, dw, dh, pat, si, st_src.fd, r, e);
+    return r ? 100 + e : 0;     /* the two ION buffers are left allocated (diagnostics only) */
+}
 void vdec_retry(void) { pthread_mutex_lock(&mx); streak = 0; cycles = 0; off_until = 0; pthread_mutex_unlock(&mx); }
 
 void vdec_status(char *out, int n)
 {
-    snprintf(out, n, "helper=%s pid=%d frames=%u imports=%u fails=%u drops=%u last=%ums g2d=%ums backoff=%d err=%s", ready ? "up" : "down", (int)helper, frames, imports, fails, drops, last_ms, g2d_ms,
+    snprintf(out, n, "helper=%s pid=%d frames=%u imports=%u copies=%u(%ums) fails=%u drops=%u last=%ums g2d=%ums backoff=%d err=%s", ready ? "up" : "down", (int)helper, frames, imports, copies, copy_ms, fails, drops, last_ms, g2d_ms,
              off_until && (int32_t)(tick_ms() - off_until) < 0, last_err[0] ? last_err : "-");
 }
