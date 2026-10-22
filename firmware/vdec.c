@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <dirent.h>
 
 #define HELPER   "/mnt/sd/bimo/vdec/bimo-vdec"
 #define LIBDIR   "/mnt/sd/bimo/vdec"
@@ -38,7 +39,8 @@ typedef struct { int flag_h; g2d_image_t src; g2d_image_t dst; } g2d_blt_t;
 static int sfd = -1; static pid_t helper = 0;
 static volatile int ready = 0;
 static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
-static unsigned frames = 0, fails = 0, drops = 0; static unsigned last_ms = 0, g2d_ms = 0; static char last_err[64] = "";
+static unsigned frames = 0, fails = 0, drops = 0, imports = 0; static unsigned last_ms = 0, g2d_ms = 0; static char last_err[64] = "";
+static int streak = 0, cycles = 0; static uint32_t off_until = 0;    /* backoff: a failing hardware path must never slow the map */
 
 static int read_all(int fd, void *b, size_t n) { size_t o = 0; while (o < n) { ssize_t r = read(fd, (char *)b + o, n - o); if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; } o += r; } return 0; }
 static int send_all(int fd, const void *b, size_t n) { size_t o = 0; while (o < n) { ssize_t r = send(fd, (const char *)b + o, n - o, MSG_NOSIGNAL); if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; } o += r; } return 0; }
@@ -61,8 +63,20 @@ static int recv_msg(int fd, hdr_t *h, void *payload, size_t cap, int *pass_fd)
 
 static void disconnect(void) { if (sfd >= 0) close(sfd); sfd = -1; ready = 0; }
 
+/* files uploaded as <name>.new while the helper ran (bimo-update.py --put x:/mnt/sd/bimo/vdec/x.new) replace the originals at the next start */
+static void adopt_staged(void)
+{
+    DIR *d = opendir(LIBDIR); if (!d) return; struct dirent *e; int n = 0;
+    while ((e = readdir(d))) {
+        size_t l = strlen(e->d_name); if (l < 5 || strcmp(e->d_name + l - 4, ".new")) continue;
+        char from[160], to[160]; snprintf(from, sizeof from, LIBDIR "/%s", e->d_name); snprintf(to, sizeof to, LIBDIR "/%.*s", (int)(l - 4), e->d_name);
+        if (rename(from, to) == 0) n++; else blog("vdec: cannot adopt %s (%d)", e->d_name, errno);
+    }
+    closedir(d); if (n) blog("vdec: adopted %d staged file(s)", n);
+}
 static int spawn_helper(void)
 {
+    adopt_staged();
     if (access(HELPER, X_OK) != 0) return -1;
     pid_t p = fork();
     if (p == 0) {
@@ -98,13 +112,14 @@ static void *start_thread(void *a)
     blog("vdec: helper never answered: software decode");
     return NULL;
 }
-void vdec_start(void) { pthread_t th; pthread_create(&th, NULL, start_thread, NULL); pthread_detach(th); }
+void vdec_start(void) { if (!g_cfg.vdec) { blog("vdec: off (cfg vdec=0)"); return; } pthread_t th; pthread_create(&th, NULL, start_thread, NULL); pthread_detach(th); }
 int  vdec_ready(void) { return ready; }
 
 int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long long dst_iommu, int dw, int dh, int fill,
                    int *x0, int *y0, int *iw, int *ih, int *src_w, int *src_h)
 {
     if (!ready || disp_g2d_fd() < 0 || !dst_iommu) return -1;
+    if (off_until && (int32_t)(tick_ms() - off_until) < 0) return -1;
     pthread_mutex_lock(&mx);
     uint32_t t0 = tick_ms();
     hdr_t h = { MAGIC, T_FRAME, (uint32_t)n };
@@ -118,7 +133,11 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
         pthread_mutex_unlock(&mx); return -1;
     }
     pic_msg_t pm; memcpy(&pm, payload, sizeof pm);
-    if (pfd >= 0) close(pfd);                              /* the IOMMU address in the message is what G2D needs */
+    /* map the decoder's buffer through our own cedar handle (the proven path); its own IOMMU address is the fallback */
+    unsigned long long src_iommu = 0; int imported = 0;
+    if (pfd >= 0 && disp_ion_import(pfd, &src_iommu) == 0) { imported = 1; imports++; }
+    else src_iommu = pm.phyY;
+    unsigned int ybase = (unsigned int)src_iommu, cbase = ybase + (pm.phyC && pm.phyC > pm.phyY ? pm.phyC - pm.phyY : pm.stride * pm.h);
     *src_w = (int)(pm.right - pm.left); *src_h = (int)(pm.bottom - pm.top);
     int sw = *src_w > 0 ? *src_w : (int)pm.w, sh = *src_h > 0 ? *src_h : (int)pm.h;
     /* fit / fill scaling into dw x dh */
@@ -133,7 +152,7 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
      * A negative origin (fill mode) is expressed as a source crop instead, so the destination rectangle stays inside. */
     g2d_blt_t b; memset(&b, 0, sizeof b);
     b.src.format = pm.fmt == 5 ? G2D_FMT_NV21 : G2D_FMT_NV12; b.src.use_phy_addr = 1;
-    b.src.laddr[0] = pm.phyY; b.src.laddr[1] = pm.phyC ? pm.phyC : pm.phyY + pm.stride * pm.h;
+    b.src.laddr[0] = ybase; b.src.laddr[1] = cbase;
     b.src.width = pm.stride; b.src.height = pm.h;
     int sx = (int)pm.left, sy = (int)pm.top, scw = sw, sch = sh;
     if (ox < 0) { int cut = (int)((long)(-ox) * sw / tw); sx += cut; scw -= 2 * cut; }
@@ -143,12 +162,22 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
     b.dst.width = dw; b.dst.height = dh;
     b.dst.clip_rect.x = cx; b.dst.clip_rect.y = cy; b.dst.clip_rect.w = cw; b.dst.clip_rect.h = ch;
     uint32_t t1 = tick_ms();
-    int r = ioctl(disp_g2d_fd(), G2D_CMD_BITBLT_H, (unsigned long)&b);
+    disp_g2d_lock(); int r = ioctl(disp_g2d_fd(), G2D_CMD_BITBLT_H, (unsigned long)&b); int g2d_errno = errno; disp_g2d_unlock();
     g2d_ms = tick_ms() - t1;
+    if (imported) disp_ion_unimport(src_iommu, pfd);
+    if (pfd >= 0) close(pfd);
     /* give the buffer back to the decoder */
     uint32_t id = pm.bufId; hdr_t rl = { MAGIC, T_RELEASE, 4 };
     send_all(sfd, &rl, sizeof rl); send_all(sfd, &id, 4);
-    if (r != 0) { snprintf(last_err, sizeof last_err, "g2d %d", errno); fails++; pthread_mutex_unlock(&mx); return -1; }
+    if (r != 0) {
+        snprintf(last_err, sizeof last_err, "g2d %d (src %s)", g2d_errno, imported ? "imported" : "helper addr"); fails++;
+        if (++streak >= 3) {                     /* three in a row: software path for 30 s; after 5 such cycles, until restart */
+            streak = 0; cycles++; off_until = tick_ms() + (cycles >= 5 ? 0x7fffffff / 2 : 30000); if (!off_until) off_until = 1;
+            blog("vdec: %s; %s", last_err, cycles >= 5 ? "hardware path disabled" : "software decode for 30 s");
+        }
+        pthread_mutex_unlock(&mx); return -1;
+    }
+    streak = 0;
     disp_ion_flush(dst, (unsigned long)dw * dh * 4);         /* G2D wrote through the IOMMU: drop the CPU's stale cache lines */
     if (cx > 0 || cy > 0 || cw < dw || ch < dh) {           /* letterbox bars (fit mode) */
         for (int y = 0; y < dh; y++) {
@@ -165,5 +194,6 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
 
 void vdec_status(char *out, int n)
 {
-    snprintf(out, n, "helper=%s pid=%d frames=%u fails=%u drops=%u last=%ums g2d=%ums err=%s", ready ? "up" : "down", (int)helper, frames, fails, drops, last_ms, g2d_ms, last_err[0] ? last_err : "-");
+    snprintf(out, n, "helper=%s pid=%d frames=%u imports=%u fails=%u drops=%u last=%ums g2d=%ums backoff=%d err=%s", ready ? "up" : "down", (int)helper, frames, imports, fails, drops, last_ms, g2d_ms,
+             off_until && (int32_t)(tick_ms() - off_until) < 0, last_err[0] ? last_err : "-");
 }

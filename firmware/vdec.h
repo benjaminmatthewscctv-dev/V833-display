@@ -19,4 +19,7 @@ int  disp_ion_alloc(unsigned long len, uint32_t **cpu, unsigned long long *iommu
 int  disp_ion_import(int fd, unsigned long long *iommu);   /* IOMMU address for a buffer fd from another process */
 void disp_ion_flush(void *cpu, unsigned long len);
 int  disp_g2d_fd(void);
+void disp_g2d_lock(void);                       /* every G2D ioctl runs under this (main.c rotates on it too) */
+void disp_g2d_unlock(void);
+void disp_ion_unimport(unsigned long long iommu, int fd);
 #endif

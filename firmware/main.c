@@ -96,6 +96,7 @@ static unsigned long long g_rbuf_iommu = 0;
 static int g_g2dfd = -1;
 static int g_ionfd = -1;
 static int g_cedarfd = -1;
+static pthread_mutex_t g_g2dmx = PTHREAD_MUTEX_INITIALIZER;   /* the engine runs one job at a time: flip rotation + vdec blits share it */
 
 static void ion_flush(void *vaddr, unsigned long len)
 {
@@ -160,6 +161,14 @@ int disp_ion_import(int fd, unsigned long long *iommu)
 }
 void disp_ion_flush(void *cpu, unsigned long len) { ion_flush(cpu, len); }
 int  disp_g2d_fd(void) { return g_g2dfd; }
+void disp_g2d_lock(void) { pthread_mutex_lock(&g_g2dmx); }
+void disp_g2d_unlock(void) { pthread_mutex_unlock(&g_g2dmx); }
+void disp_ion_unimport(unsigned long long iommu, int fd)
+{
+    if (g_cedarfd < 0) return;
+    struct bb_iommu ip; memset(&ip, 0, sizeof ip); ip.fd = fd; ip.iommu_addr = (unsigned int)iommu;
+    ioctl(g_cedarfd, 0x503, &ip);                                     /* IOCTL_FREE_IOMMU_ADDR */
+}
 
 static void disp_commit(unsigned long long addr)
 {
@@ -213,7 +222,8 @@ static int g2d_rotate(unsigned int src_addr, unsigned int dst_addr)
     b.src.width = LW; b.src.height = LH; b.src.clip_rect.w = LW; b.src.clip_rect.h = LH;
     b.dst.format = 0; b.dst.use_phy_addr = 1; b.dst.laddr[0] = dst_addr;
     b.dst.width = PW; b.dst.height = PH; b.dst.clip_rect.w = PW; b.dst.clip_rect.h = PH;
-    return ioctl(g_g2dfd, G2D_CMD_BITBLT_H, (unsigned long)&b);
+    pthread_mutex_lock(&g_g2dmx); int r = ioctl(g_g2dfd, G2D_CMD_BITBLT_H, (unsigned long)&b); pthread_mutex_unlock(&g_g2dmx);
+    return r;
 }
 static void flush_cb(lv_display_t *d, const lv_area_t *area, uint8_t *px)
 {

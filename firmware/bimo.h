@@ -99,6 +99,7 @@ typedef struct {
     int   gps_src;          /* GPS view source: 0 auto, 1 deck, 2 phone */
     int   gps_log;          /* 1 = log fixes to the SD card (1 Hz CSV) */
     int   gps_map;          /* GPS view: 1 = MAP (the deck's map stream), 0 = DETAILS */
+    int   vdec;             /* 1 = use the video engine + G2D for mirror/map frames when the helper is on the card (default) */
     int   jack_hunt;        /* 1 = log every input event / GPIO change while looking for a 3.5 mm plug signal (diagnostics) */
     int   audio_out;        /* stream/tone output: 0 = speaker + car line-out, 1 = speaker only, 2 = line-out only */
     char  update_key[48];   /* shared secret for wireless updates on PORT_UPDATE (empty = updates disabled) */

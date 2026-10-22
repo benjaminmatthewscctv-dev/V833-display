@@ -27,6 +27,7 @@
 #include <stdarg.h>
 #include "vdecoder.h"
 #include "memoryAdapter.h"
+extern int ion_alloc_vir2fd(void *vir);     /* added to the SDK allocator: dma-buf fd of a decoder buffer */
 
 #define MAGIC 0x31434456u
 enum { T_FRAME = 1, T_RELEASE = 2, T_RESET = 3, T_PICTURE = 10, T_ERROR = 11, T_DROPPED = 12 };
@@ -142,7 +143,8 @@ static void session(int fd)
             }
             pic_msg_t pm = { (uint32_t)pic->nWidth, (uint32_t)pic->nHeight, (uint32_t)pic->nLineStride, (uint32_t)pic->ePixelFormat, (uint32_t)pic->nBufId,
                              (uint32_t)pic->phyYBufAddr, (uint32_t)pic->phyCBufAddr, (uint32_t)pic->nLeftOffset, (uint32_t)pic->nTopOffset, (uint32_t)pic->nRightOffset, (uint32_t)pic->nBottomOffset };
-            if (send_msg(fd, T_PICTURE, &pm, sizeof pm, pic->nBufFd > 0 ? pic->nBufFd : -1) != 0) break;   /* nBufFd is 0 for the decoder's own buffers: the IOMMU addresses are what the firmware uses */
+            int bfd = pic->nBufFd > 0 ? pic->nBufFd : ion_alloc_vir2fd(pic->pData0);
+            if (send_msg(fd, T_PICTURE, &pm, sizeof pm, bfd) != 0) break;   /* nBufFd is 0 for the decoder's own buffers: the IOMMU addresses are what the firmware uses */
             v.frames++; n_rep++; us_rep += dt;
             if (now_us() - t_report > 30000000) { logline("%d frames in 30 s, avg decode %lld us, %d errors, held %d", n_rep, n_rep ? us_rep / n_rep : 0, v.errors, v.nheld); t_report = now_us(); n_rep = 0; us_rep = 0; }
         } else if (h.type == T_RELEASE && h.len >= 4) {
@@ -199,9 +201,9 @@ static int test(const char *path, int count)
         if (!pic) { printf("decode %d: no picture (err %d)\n", i, err); continue; }
         decoded++; total += dt; if (dt < best) best = dt;
         if (i == 0 || i == count - 1)
-            printf("picture: fmt=%d %dx%d stride=%d crop=[%d,%d,%d,%d] data0=%p phyY=0x%lx phyC=0x%lx fd=%d bufId=%d size=%d  decode %lld us\n",
+            printf("picture: fmt=%d %dx%d stride=%d crop=[%d,%d,%d,%d] data0=%p phyY=0x%lx phyC=0x%lx fd=%d (vir2fd %d) bufId=%d size=%d  decode %lld us\n",
                    pic->ePixelFormat, pic->nWidth, pic->nHeight, pic->nLineStride, pic->nLeftOffset, pic->nTopOffset, pic->nRightOffset, pic->nBottomOffset,
-                   (void *)pic->pData0, (unsigned long)pic->phyYBufAddr, (unsigned long)pic->phyCBufAddr, pic->nBufFd, pic->nBufId, pic->nBufSize, dt);
+                   (void *)pic->pData0, (unsigned long)pic->phyYBufAddr, (unsigned long)pic->phyCBufAddr, pic->nBufFd, ion_alloc_vir2fd(pic->pData0), pic->nBufId, pic->nBufSize, dt);
         if (i == count - 1 && pic->pData0) {
             FILE *o = fopen("/tmp/vdec_out.nv12", "wb");
             if (o) {

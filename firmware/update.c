@@ -194,7 +194,8 @@ static void *client_thread(void *a)
         long size = atol(v);
         if ((strncmp(path, "/mnt/sd/", 8) && strncmp(path, "/tmp/", 5)) || strstr(path, "..") || size <= 0 || size > 64 * 1024 * 1024) { reply(fd, "ERR put: /mnt/sd/... or /tmp/..., size 1..64 MB"); goto done; }
         char *slash = strrchr(path, '/'); if (slash && slash != path) { *slash = 0; char mk[220]; snprintf(mk, sizeof mk, "mkdir -p '%s'", path); system(mk); *slash = '/'; }
-        int out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+        char tmpp[160]; snprintf(tmpp, sizeof tmpp, "%s.tmp", path);
+        int out = open(tmpp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
         if (out < 0) { reply(fd, "ERR cannot write %s (%d)", path, errno); goto done; }
         static uint8_t pb[16384]; long got = 0;
         while (got < size) {
@@ -205,8 +206,9 @@ static void *client_thread(void *a)
             got += r;
         }
         fsync(out); close(out);
-        if (got != size) { reply(fd, "ERR received %ld of %ld", got, size); goto done; }
-        if (strlen(md5p) == 32) { char sum[80], c[260]; snprintf(c, sizeof c, "md5sum '%s'", path); sh_out(c, sum, sizeof sum); if (strncmp(sum, md5p, 32)) { reply(fd, "ERR md5 mismatch"); unlink(path); goto done; } }
+        if (got != size) { unlink(tmpp); reply(fd, "ERR received %ld of %ld", got, size); goto done; }
+        if (strlen(md5p) == 32) { char sum[80], c[260]; snprintf(c, sizeof c, "md5sum '%s'", tmpp); sh_out(c, sum, sizeof sum); if (strncmp(sum, md5p, 32)) { reply(fd, "ERR md5 mismatch"); unlink(tmpp); goto done; } }
+        if (rename(tmpp, path) != 0) { reply(fd, "ERR rename to %s (%d)", path, errno); unlink(tmpp); goto done; }
         reply(fd, "DONE %s %ld bytes", path, size); goto done;
     }
     if (!strcmp(cmd, "vdecstat")) {            /* the hardware decode path: helper state, frames, timings */
