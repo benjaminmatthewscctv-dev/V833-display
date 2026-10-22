@@ -108,8 +108,15 @@ int sd_format(char *msg, int n)
     int rc = system("/usr/bin/newfs_msdos -F 32 -L BIMO /dev/mmcblk0 >/tmp/newfs.log 2>&1");
     if (rc != 0) rc = system("/usr/bin/newfs_msdos -F 32 /dev/mmcblk0 >/tmp/newfs.log 2>&1");
     if (rc != 0) rc = system("/usr/bin/newfs_msdos /dev/mmcblk0 >/tmp/newfs.log 2>&1");
-    int fd = open("/dev/mmcblk0", O_RDONLY); if (fd >= 0) { ioctl(fd, BLKRRPART); close(fd); }   /* the kernel forgets the old partitions */
+    /* the kernel must forget the old partition table (the new volume starts at sector 0, the old p1 at 4 MB): every mount of the
+     * card has to be gone first, or BLKRRPART fails with EBUSY and p1 would be mounted again */
+    sync(); usleep(300000);
+    for (int i = 0; i < 10; i++) { if (umount2(SD_MNT, 0) < 0 && errno == EINVAL) break; usleep(200000); }
+    int rr = -1;
+    for (int i = 0; i < 10 && rr < 0; i++) { int fd = open("/dev/mmcblk0", O_RDONLY); if (fd >= 0) { rr = ioctl(fd, BLKRRPART); close(fd); } if (rr < 0) usleep(300000); }
+    blog("sd: partition re-read %s", rr == 0 ? "ok" : "refused (a reboot picks the new volume up)");
     sync(); usleep(500000);
+    if (file_exists("/dev/mmcblk0p1")) { usleep(1500000); }
     if (rc != 0) { snprintf(msg, n, "newfs_msdos failed (%d)", rc); blog("sd: %s", msg); pthread_mutex_unlock(&mx); return -1; }
     if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); sd_backup_config(); snprintf(msg, n, "card formatted: %u MB free", st.free_mb); blog("sd: %s", msg); }
     else snprintf(msg, n, "formatted, but the new volume did not mount: re-insert the card");
