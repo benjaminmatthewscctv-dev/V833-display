@@ -16,6 +16,7 @@
 #include "update.h"
 #include "camera.h"
 #include "audio.h"
+#include "sdcard.h"
 #include "mirror.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -184,6 +185,11 @@ static void *client_thread(void *a)
             else usleep(20000);
         }
         close(efd); reply(fd, "DONE %d events", n); goto done;
+    }
+    if (!strcmp(cmd, "sdformat")) {            /* ERASES the SD card: one FAT32 volume over the whole device (same as the SYSTEM page button) */
+        char v[8]; kv(line, "confirm", v, sizeof v);
+        if (strcmp(v, "yes")) { reply(fd, "ERR add confirm=yes to erase the card"); goto done; }
+        char m[80]; int r = sd_format(m, sizeof m); reply(fd, "%s %s", r == 0 ? "DONE" : "ERR", m); goto done;
     }
     if (!strcmp(cmd, "set")) {                 /* cmd=set key=hostname value=Nav : a /etc/bimo.conf setting, saved */
         char key2[32], val[80]; kv(line, "name", key2, sizeof key2); kv(line, "value", val, sizeof val);
