@@ -289,6 +289,15 @@ The Pi renderer now captures at 8 fps (`cyberdeck.yaml` display.fps); the displa
   on the Pi evaluates page state. WebGL is hardware (ANGLE on V3D 7.1), so the globe's ~5-6 repaints/s parked is
   the Pi's rendering budget for Google 3D tiles, not a software fallback.
 
+## 8i. Evening touches (2026-10-22)
+- Top bar reads the display's name (cfg hostname, upper-cased: NAV DISPLAY) instead of BIMO COMMAND (`ui.c`).
+- AWB (`camera.c`): the per-frame gray-world estimate is only tracked slowly (3 % dead band, 1/16 of the error, at most
+  2 % per frame); the old 3/4 blend flickered the colours at dusk / indoor light.
+- The mouse pointer at the top-left of the map was the nested labwc's cursor on the Pi (nothing moves the headless
+  seat's pointer; wf-recorder 0.5 has no cursor option). `display_map.py` now writes an all-transparent Xcursor theme to
+  `~/.icons/blank` and points the private labwc at it (`environment`: XCURSOR_THEME=blank).
+- GIGA deck_input 0.41 (watchdog + sender thread) is in AI-Cyberdeck with `giga/flash_deck_input.sh` for the Pi.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send
