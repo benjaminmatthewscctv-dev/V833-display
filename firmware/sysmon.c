@@ -270,7 +270,7 @@ void cfg_load(void)
         S("sta_ssid", sta_ssid) S("sta_pass", sta_pass) S("sta_bssid", sta_bssid) S("sta_avoid", sta_avoid) S("hostname", hostname) S("update_key", update_key)
         I("usb_tether", usb_tether) I("brightness", brightness) I("rear_takeover", rear_takeover)
         I("mirror_touch", mirror_touch) I("radar_tone", radar_tone) I("mirror_fit", mirror_fit)
-        I("touch_hi_sens", touch_hi_sens) I("gps_src", gps_src) I("gps_log", gps_log) I("gps_map", gps_map) I("gps_full", gps_full) I("audio_out", audio_out) I("jack_hunt", jack_hunt) I("vdec", vdec)
+        I("touch_hi_sens", touch_hi_sens) I("gps_src", gps_src) I("gps_log", gps_log) I("gps_map", gps_map) I("gps_full", gps_full) I("audio_out", audio_out) I("jack_hunt", jack_hunt) I("vdec", vdec) I("vdec_fmt", vdec_fmt)
         if (!strncmp(k, "cam", 3) && (k[3] == '0' || k[3] == '1') && k[4] == '_') {
             cam_params_t *cp = &g_cfg.cam[k[3] - '0']; const char *f = k + 5; int iv = atoi(v);
             if (!strcmp(f, "wb_auto")) cp->wb_auto = iv; else if (!strcmp(f, "gain_r")) cp->gain_r = iv;

@@ -13,7 +13,8 @@ int  vdec_ready(void);                          /* 1 while the helper answers */
  * (fill=1) the destination; *x0,*y0,*iw,*ih describe the drawn rectangle. 0 ok, -1 = use the software path */
 int  vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long long dst_iommu, int dw, int dh, int fill,
                     int *x0, int *y0, int *iw, int *ih, int *src_w, int *src_h);
-void vdec_status(char *out, int n);             /* one line for diagnostics */
+void vdec_status(char *out, int n);
+void vdec_retry(void);                          /* clear the failure backoff (after a settings change) */             /* one line for diagnostics */
 /* main.c: an ION buffer with its IOMMU address (what the display engine and G2D use) */
 int  disp_ion_alloc(unsigned long len, uint32_t **cpu, unsigned long long *iommu, int *fd_out);
 int  disp_ion_import(int fd, unsigned long long *iommu);   /* IOMMU address for a buffer fd from another process */

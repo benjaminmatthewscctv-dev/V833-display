@@ -256,7 +256,9 @@ static void *client_thread(void *a)
         else if (!strcmp(key2, "gps_full")) g_cfg.gps_full = atoi(val);
         else if (!strcmp(key2, "brightness")) g_cfg.brightness = atoi(val);
         else if (!strcmp(key2, "radar_tone")) g_cfg.radar_tone = atoi(val);
-        else { reply(fd, "ERR settable: hostname audio_out gps_full brightness radar_tone"); goto done; }
+        else if (!strcmp(key2, "vdec")) g_cfg.vdec = atoi(val);
+        else if (!strcmp(key2, "vdec_fmt")) { g_cfg.vdec_fmt = (int)strtol(val, 0, 0); vdec_retry(); }
+        else { reply(fd, "ERR settable: hostname audio_out gps_full brightness radar_tone vdec vdec_fmt"); goto done; }
         cfg_save(); blog("update: set %s=%s", key2, val); reply(fd, "DONE %s=%s", key2, val); goto done;
     }
     if (!strcmp(cmd, "dmesg")) {               /* the kernel log ring (read-only) */

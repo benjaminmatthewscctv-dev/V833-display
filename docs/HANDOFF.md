@@ -215,7 +215,7 @@ in the config; SYSTEM has the calibrate button. Injected taps (`tap` message) go
 - Flash when the display is back: `~/bimo/flash-display.sh` on the Pi (staged build in `~/deck-stage/bimo-firmware/bimo`), or
   `python tools/bimo-update.py --install` from this laptop on the display's network.
 
-## 8e. Hardware JPEG decode (built 2026-10-22, untested on the chip until Benjamin is back)
+## 8e. Hardware JPEG decode (2026-10-22, WORKING: 6 ms per 1136x720 frame on the display instead of ~80 ms)
 
 The map / mirror frames are MJPEG decoded by tjpgd on the one Cortex-A7 (~80 ms per 1136x720 frame = ~4.8 fps, and the
 CPU time starves audio). The V833 has a Cedar video engine (`/dev/cedar_dev`) and a G2D blitter; the stock Tina
@@ -237,9 +237,14 @@ the decoder runs as a separate musl helper:
 - To test: `bash deploy/stage-vdec.sh <display ip>` (puts the 8 files + a test JPEG on the card, runs the self-test
   through the current firmware's `cmd=vdec`). If the RESULT line shows decodes with sane timing, flash the 1.1.0 build
   from this tree (`firmware/bimo`), which starts the helper at boot, and watch `--vdec-stat` + `--log`.
-  Things to verify on the hardware: libVE accepting the chip (the Tina one did not), the NV12 G2D format constant,
-  whether `phyY` from the decoder is already an IOMMU address usable by G2D (else import the fd with
-  `disp_ion_import`), and the decoder's crop/stride for odd-sized frames.
+  Verified on the hardware (2026-10-22 morning): the V833 libVE accepts the chip; decode 2-3 ms; the G2D NV12 format is
+  **0x29** (g2d_fmt_enh YUV420UVC_U1V1U0V0; 0x4d hangs the engine for its 100 ms timeout, errno 1, nothing in dmesg;
+  `cfg vdec_fmt` overrides it live via `--set vdec_fmt=N`); the decoder's buffer fd (from the allocator's
+  `ion_alloc_vir2fd`, added to the SDK) is imported through the firmware's own cedar handle; every G2D job runs under one
+  lock with the flip rotation. The engine refuses JPEGs with 1x2 sampling on all three components (the display's own
+  screenshots); the Pi's wf-recorder stream is plain 4:2:0. A failing hardware path backs off to software (3 fails ->
+  30 s, 5 cycles -> until restart); `cfg vdec=0` turns it off. Helper files uploaded as `<name>.new` while it runs are
+  adopted at the next start (`put` itself is now temp + rename).
 
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
