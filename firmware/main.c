@@ -532,6 +532,7 @@ int main(int argc, char **argv)
     blog("cams: front=%p rear=%p", (void *)g_front, (void *)g_rear);
 
     mirror_init(UI_W, UI_H);
+    { int cw, ch; view_gps_canvas(&cw, &ch); mirror_set_output(cw, ch); }   /* the renderer's first frames already match the map */
     vdec_start();
     hub_init();
     update_init();

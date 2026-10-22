@@ -47,6 +47,7 @@ void view_deck_build(lv_obj_t *c);     void view_deck_tick(void);   void view_de
 void view_mirror_build(lv_obj_t *c);   void view_mirror_tick(void); void view_mirror_shown(int v);
 void view_cams_build(lv_obj_t *c);     void view_cams_tick(void);   void view_cams_shown(int v);
 void view_radar_build(lv_obj_t *c);    void view_radar_tick(void);  void view_radar_slow(void);
+void view_gps_canvas(int *w, int *h);
 void view_gps_build(lv_obj_t *c);      void view_gps_tick(void);    void view_gps_slow(void);   void view_gps_shown(int v);
 int  gps_speed_mph(void);              /* view_gps.c: live speed from the chosen source, -1 when no fix */
 void view_hub_build_bimo(lv_obj_t *c); void view_hub_build_deck(lv_obj_t *c); void view_hub_build_studio(lv_obj_t *c);

@@ -173,6 +173,12 @@ static void map_apply(void)
 static void full_cb(lv_event_t *e) { (void)e; g_cfg.gps_full = 1; cfg_save(); map_apply(); }
 static void exit_full_cb(lv_event_t *e) { (void)e; g_cfg.gps_full = 0; cfg_save(); map_apply(); }
 static void map_cb(lv_event_t *e) { map_mode = (int)(intptr_t)lv_event_get_user_data(e); if (g_cfg.gps_map != map_mode) { g_cfg.gps_map = map_mode; cfg_save(); } map_apply(); }
+/* the map canvas the GPS view will use with the current settings (main.c announces it to the renderer at boot, so the
+ * deck renders at that size from its first frame and nothing is scaled) */
+void view_gps_canvas(int *w, int *h)
+{
+    if (g_cfg.gps_full) { *w = UI_W - RAIL_W - SIDE_W; *h = UI_H; } else { *w = MAP_W; *h = MAP_H; }
+}
 void view_gps_shown(int visible)
 {
     if (visible) { map_built = 1; map_mode = g_cfg.gps_map; map_apply(); }
