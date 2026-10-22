@@ -153,8 +153,13 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
             ybase = (unsigned int)cp_src.iommu; cbase = ybase + ylen; copy_ms = tick_ms() - tc; copies++;
         }
     }
-    *src_w = (int)(pm.right - pm.left); *src_h = (int)(pm.bottom - pm.top);
-    int sw = *src_w > 0 ? *src_w : (int)pm.w, sh = *src_h > 0 ? *src_h : (int)pm.h;
+    /* the picture size is nWidth x nHeight; the crop rectangle only ever removes MJPEG's 16-px padding, and the decoder
+     * leaves stale crop values behind after a resolution change (a 960x640 crop on a 1136x720 stream was seen) */
+    int cw = (int)(pm.right - pm.left), chh = (int)(pm.bottom - pm.top);
+    int crop_ok = pm.left == 0 && pm.top == 0 && cw > 0 && chh > 0 && cw <= (int)pm.w && chh <= (int)pm.h && (int)pm.w - cw < 16 && (int)pm.h - chh < 16;
+    if (!crop_ok) { pm.left = 0; pm.top = 0; pm.right = pm.w; pm.bottom = pm.h; cw = (int)pm.w; chh = (int)pm.h; }
+    *src_w = cw; *src_h = chh;
+    int sw = cw, sh = chh;
     /* fit / fill scaling into dw x dh */
     int tw, th;
     if (!fill) { if ((long)sw * dh > (long)sh * dw) { tw = dw; th = (int)((long)sh * dw / sw); } else { th = dh; tw = (int)((long)sw * dh / sh); } }
