@@ -272,6 +272,10 @@ The Pi renderer now captures at 8 fps (`cyberdeck.yaml` display.fps); the displa
 - Pi `cyberdeck.yaml` display: w 1136, h 720, fps 15, page `&fps=15`; the kiosk page hides its HUD and speed box.
 - A renderer resize (DETAILS <-> full) still re-modes the headless output and restarts chromium (~2 s); both sizes
   are 1:1.
+- The real cause of the soft map: the MJPEG core in the helper keeps the FIRST stream's size and never reports a
+  resolution change, so after the renderer went 960x640 -> 1136x720 the pictures stayed 960x640 (`--vdec-dump` showed
+  "src 960x640" for a 1136x720 JPEG). `bimo-vdec` now parses each JPEG's SOF and reopens the decoder when the size
+  changes. Verified: hello 1136x720, picture 1136x720, canvas 1136x720, no scaling anywhere.
 
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
