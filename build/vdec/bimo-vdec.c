@@ -38,12 +38,31 @@ typedef struct { uint32_t w, h, stride, fmt, bufId, phyY, phyC, left, top, right
 static long long now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return (long long)tv.tv_sec * 1000000 + tv.tv_usec; }
 static void logline(const char *fmt, ...) { va_list ap; va_start(ap, fmt); fprintf(stderr, "vdec: "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n"); va_end(ap); }
 
+/* the frame size from a JPEG's SOF marker (0 if not found): the MJPEG core keeps the first stream's size and never
+ * reports a resolution change, so the helper must notice it and reopen the decoder itself */
+static int jpeg_size(const uint8_t *d, int n, int *w, int *h)
+{
+    int i = 2; *w = *h = 0;
+    if (n < 4 || d[0] != 0xff || d[1] != 0xd8) return -1;
+    while (i + 9 < n) {
+        if (d[i] != 0xff) { i++; continue; }
+        int m = d[i + 1]; if (m == 0xff) { i++; continue; }
+        if (m == 0xd8 || (m >= 0xd0 && m <= 0xd7) || m == 0x01) { i += 2; continue; }
+        int len = (d[i + 2] << 8) | d[i + 3];
+        if (m == 0xc0 || m == 0xc1 || m == 0xc2) { *h = (d[i + 5] << 8) | d[i + 6]; *w = (d[i + 7] << 8) | d[i + 8]; return (*w && *h) ? 0 : -1; }
+        if (m == 0xda) return -1;
+        i += 2 + len;
+    }
+    return -1;
+}
+
 /* ---------------- decoder wrapper ---------------- */
 typedef struct {
     struct ScMemOpsS *memops;
     VideoDecoder *dec;
     int inited, frames, errors;
     VideoPicture *held[INFLIGHT]; int nheld;
+    int sw, sh;                 /* the JPEG size the decoder was opened for */
 } vd_t;
 
 static int vd_open(vd_t *v)
@@ -85,7 +104,9 @@ static int vd_submit(vd_t *v, const uint8_t *data, int len)
 static VideoPicture *vd_decode(vd_t *v, const uint8_t *data, int len, int *err)
 {
     *err = 0;
-    if (!v->inited && vd_open(v) != 0) { *err = 1; return NULL; }
+    int jw = 0, jh = 0; jpeg_size(data, len, &jw, &jh);
+    if (v->inited && jw && (jw != v->sw || jh != v->sh)) { logline("frame size %dx%d -> %dx%d: reopening the decoder", v->sw, v->sh, jw, jh); vd_close(v); }
+    if (!v->inited) { if (vd_open(v) != 0) { *err = 1; return NULL; } v->sw = jw; v->sh = jh; }
     if (v->nheld >= INFLIGHT) { ReturnPicture(v->dec, v->held[0]); memmove(v->held, v->held + 1, sizeof v->held[0] * (INFLIGHT - 1)); v->nheld--; }
     if (vd_submit(v, data, len) != 0) { *err = 2; return NULL; }
     int ret = DecodeVideoStream(v->dec, 0, 0, 0, 0);
