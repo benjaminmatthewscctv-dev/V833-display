@@ -246,6 +246,12 @@ the decoder runs as a separate musl helper:
   30 s, 5 cycles -> until restart); `cfg vdec=0` turns it off. Helper files uploaded as `<name>.new` while it runs are
   adopted at the next start (`put` itself is now temp + rename).
 
+## 8f. WHERE TO? on the full-screen map (2026-10-22)
+The map column (`view_gps.c`, `side`) got a search box + GO / STOP under AHEAD: same path as the DETAILS box (cmd
+`nav_go` / ctrl `nav_stop` to the deck -> `/nav/go`, `/nav/stop`). The on-screen keyboard covers the bottom 300 px, so
+the box lifts to y=372 while typing and drops back when the keyboard folds (`ui_keyboard_shown`).
+The Pi renderer now captures at 8 fps (`cyberdeck.yaml` display.fps); the display decodes in 6 ms, so the Pi is the limit.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send

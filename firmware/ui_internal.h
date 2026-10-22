@@ -59,6 +59,7 @@ int  ui_is_fullscreen(void);
 int  cam_has_signal(cam_t *c);
 void cam_blit_fit(const uint32_t *src, int sw, int sh, uint32_t *dst, int dw, int dh);
 void ui_keyboard_attach(lv_obj_t *textarea);   /* on-screen keyboard for a textarea */
+int  ui_keyboard_shown(void);
 void ui_radar_test(void);
 void ui_snapshot(int rear);            /* camera frame -> /mnt/sd/bimo/snapshots */
 void cams_takeover_check(void);        /* view_cams.c: rear AV signal -> fullscreen rear */

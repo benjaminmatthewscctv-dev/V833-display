@@ -23,6 +23,7 @@ static lv_obj_t *nav_dest, *nav_step, *nav_dist, *nav_rem, *nav_ta, *btn_go, *bt
 #define MAP_H 640
 static lv_obj_t *panel_m, *panel_r, *map_cv, *map_empty, *map_nav, *map_nav_step, *map_nav_sub, *btn_map, *btn_details, *btn_full, *exit_full;
 #define SIDE_W 312                           /* the column beside the full-screen map: next turn, speed, what is ahead */
+static lv_obj_t *side_ta, *side_go, *side_stop, *side_cap;   /* WHERE TO? in the full-screen map's column */
 static lv_obj_t *side, *side_step, *side_dist, *side_eta, *side_speed, *side_limit, *side_road, *side_row[6]; static uint32_t side_road_gen = 0, side_nav_gen = 0;
 static int map_mode = 0, map_prev_active = -1, map_bound = 0, map_built = 0, map_cw = MAP_W, map_ch = MAP_H; static uint32_t map_seq = 0;
 static uint32_t seen_gen = 0, last_paint = 0;
@@ -66,12 +67,21 @@ static void src_cb(lv_event_t *e)
 static void log_cb(lv_event_t *e) { (void)e; g_cfg.gps_log = lv_obj_has_state(btn_log, LV_STATE_CHECKED); cfg_save(); }
 static void reset_cb(lv_event_t *e) { (void)e; trip_m = 0; max_mph = 0; moving_s = 0; speed_sum = 0; speed_n = 0; have_last = 0; seen_gen = 0; }
 
-static void go_cb(lv_event_t *e)
+static void go_text(lv_obj_t *ta)
 {
-    (void)e; const char *txt = lv_textarea_get_text(nav_ta);
+    const char *txt = lv_textarea_get_text(ta);
     hub_client_t dn; if (hub_client_by_role("deck", &dn) != 0) { ui_toast("NAVIGATE", "the cyberdeck is not on the hub", C_WARN); return; }
     if (!txt || !txt[0]) { ui_toast("NAVIGATE", "type a place or address first", C_WARN); return; }
     hub_send_cmd(dn.id, "nav_go", txt); ui_toast("NAVIGATE", "routing on the cyberdeck...", C_INFO);
+}
+static void go_cb(lv_event_t *e) { (void)e; go_text(nav_ta); }
+static void side_go_cb(lv_event_t *e) { (void)e; go_text(side_ta); }
+/* the keyboard covers the bottom 300 px: while the column's box is being typed in, lift it above the keyboard
+ * (view_gps_tick drops it back once the keyboard folds) */
+static int side_ta_lifted = 0;
+static void side_ta_ev(lv_event_t *e)
+{
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED && !side_ta_lifted) { side_ta_lifted = 1; lv_obj_align(side_ta, LV_ALIGN_TOP_LEFT, 0, 372); lv_obj_move_foreground(side_ta); ui_mark_dirty(); }
 }
 static void stop_cb(lv_event_t *e)
 {
@@ -254,6 +264,14 @@ void view_gps_build(lv_obj_t *c)
         side_row[i] = ui_label(side, "", F_SM, C_FG2); lv_obj_set_width(side_row[i], SIDE_W - 24); lv_label_set_long_mode(side_row[i], LV_LABEL_LONG_DOT);
         lv_obj_align(side_row[i], LV_ALIGN_TOP_LEFT, 0, 304 + i * 30);
     }
+    /* WHERE TO?: start / stop a route from the full-screen map (same path as the DETAILS box: cmd nav_go to the deck) */
+    side_cap = ui_caption(side, "WHERE TO?"); lv_obj_align(side_cap, LV_ALIGN_TOP_LEFT, 0, 500);
+    side_ta = lv_textarea_create(side); lv_obj_set_size(side_ta, SIDE_W - 24, 44); lv_obj_align(side_ta, LV_ALIGN_TOP_LEFT, 0, 522);
+    lv_textarea_set_one_line(side_ta, 1); lv_textarea_set_placeholder_text(side_ta, "place or address");
+    lv_obj_set_style_bg_color(side_ta, C_BG2, 0); lv_obj_set_style_text_color(side_ta, C_FG, 0); lv_obj_set_style_border_color(side_ta, C_LINE2, 0);
+    lv_obj_set_style_text_font(side_ta, F_SM, 0); ui_keyboard_attach(side_ta); lv_obj_add_event_cb(side_ta, side_ta_ev, LV_EVENT_ALL, NULL);
+    side_go = ui_button(side, "GO", (SIDE_W - 24) / 2 - 4, 48, C_OK); lv_obj_align(side_go, LV_ALIGN_TOP_LEFT, 0, 576); lv_obj_add_event_cb(side_go, side_go_cb, LV_EVENT_CLICKED, NULL);
+    side_stop = ui_button(side, "STOP", (SIDE_W - 24) / 2 - 4, 48, C_ALERT); lv_obj_align(side_stop, LV_ALIGN_TOP_LEFT, (SIDE_W - 24) / 2 + 4, 576); lv_obj_add_event_cb(side_stop, stop_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(side, LV_OBJ_FLAG_HIDDEN);
 
     /* ---- middle: compass + limit */
@@ -421,6 +439,7 @@ static void paint(void)
 void view_gps_tick(void)
 {
     side_refresh();
+    if (side_ta_lifted && !ui_keyboard_shown()) { side_ta_lifted = 0; lv_obj_align(side_ta, LV_ALIGN_TOP_LEFT, 0, 522); ui_mark_dirty(); }
     if (map_mode) {
         static int had = -2; int ms = mirror_map_source();
         if (ms != had) { had = ms; map_apply(); }

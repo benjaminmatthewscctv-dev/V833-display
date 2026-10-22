@@ -465,6 +465,7 @@ static void ta_focus(lv_event_t *e)
         ui_mark_dirty();
     }
 }
+int  ui_keyboard_shown(void) { return kb && !lv_obj_has_flag(kb, LV_OBJ_FLAG_HIDDEN); }
 void ui_keyboard_attach(lv_obj_t *ta)
 {
     lv_obj_add_event_cb(ta, ta_focus, LV_EVENT_ALL, NULL);
