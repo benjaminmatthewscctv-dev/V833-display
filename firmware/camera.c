@@ -122,9 +122,16 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
         if (ngr<64) ngr=64; if (ngr>2048) ngr=2048;
         if (ngg<64) ngg=64; if (ngg>2048) ngg=2048;
         if (ngb<64) ngb=64; if (ngb>2048) ngb=2048;
-        c->gr = (c->gr*3 + ngr) >> 2;
-        c->gg = (c->gg*3 + ngg) >> 2;
-        c->gb = (c->gb*3 + ngb) >> 2;
+        /* the per-frame gray-world estimate is noisy (the mid-tone pixel set changes every frame, more so while AE is
+         * still stepping), and a 3/4 blend chased it: visible colour flicker at dusk / indoor light. Track it slowly:
+         * ignore changes under 3 %, move 1/16 of the way per frame, never more than 2 % per frame. */
+        int *cg[3] = { &c->gr, &c->gg, &c->gb }; int ng[3] = { ngr, ngg, ngb };
+        for (int k = 0; k < 3; k++) {
+            int cur = *cg[k], d = ng[k] - cur, lim = cur / 50 + 1;          /* 2 % of the current gain */
+            if (d > -(cur * 3 / 100) && d < cur * 3 / 100) continue;         /* dead band: 3 % */
+            d /= 16; if (d > lim) d = lim; if (d < -lim) d = -lim; if (!d) d = ng[k] > cur ? 1 : -1;
+            *cg[k] = cur + d;
+        }
     }
     c->luma = (int)(lumaSum / ((long)ow * oh));            /* mean Y of the whole frame, 0..255 */
     /* motion: mean abs diff of grid luma vs prev */

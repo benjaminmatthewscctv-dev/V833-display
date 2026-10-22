@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <time.h>
 
 sysinfo_t    g_sys;
@@ -506,10 +507,13 @@ static void build_top(lv_obj_t *scr)
     lv_obj_set_style_border_side(topbar, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_color(topbar, C_LINE, 0); lv_obj_set_style_border_width(topbar, 1, 0);
 
-    lv_obj_t *brand = ui_label(topbar, "BIMO", F_LG, C_ACCENT);
+    /* the display's name (SYSTEM > name / cfg hostname, "Nav"), upper-cased: it used to read BIMO COMMAND */
+    char bname[34]; snprintf(bname, sizeof bname, "%s", g_cfg.hostname[0] ? g_cfg.hostname : "NAV");
+    for (char *q = bname; *q; q++) *q = (char)toupper((unsigned char)*q);
+    lv_obj_t *brand = ui_label(topbar, bname, F_LG, C_ACCENT);
     lv_obj_set_style_text_letter_space(brand, 3, 0);
     lv_obj_align(brand, LV_ALIGN_LEFT_MID, 22, 0);
-    lv_obj_t *sub = ui_label(topbar, "COMMAND", F_LG, C_MUTED);
+    lv_obj_t *sub = ui_label(topbar, "DISPLAY", F_LG, C_MUTED);
     lv_obj_set_style_text_letter_space(sub, 3, 0);
     lv_obj_align_to(sub, brand, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
 
