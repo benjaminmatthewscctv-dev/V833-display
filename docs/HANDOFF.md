@@ -264,6 +264,15 @@ The map column (`view_gps.c`, `side`) got a search box + GO / STOP under AHEAD: 
 the box lifts to y=372 while typing and drops back when the keyboard folds (`ui_keyboard_shown`).
 The Pi renderer now captures at 8 fps (`cyberdeck.yaml` display.fps); the display decodes in 6 ms, so the Pi is the limit.
 
+## 8g. 1:1 map, no scaling (2026-10-22 afternoon)
+- The display announces the GPS map canvas at boot (`view_gps_canvas`: full = 1600-152-312 = 1136x720, else 960x640),
+  so the renderer's first hello/ACK already matches; before, it rendered 1600x720 (the mirror's max) then resized.
+- `vdec.c` trusts nWidth x nHeight; the decoder's crop is only honoured as <16 px padding removal (it kept a stale
+  960x640 crop after a resolution change, so a window of the frame was blitted and scaled: the "soft" map).
+- Pi `cyberdeck.yaml` display: w 1136, h 720, fps 15, page `&fps=15`; the kiosk page hides its HUD and speed box.
+- A renderer resize (DETAILS <-> full) still re-modes the headless output and restarts chromium (~2 s); both sizes
+  are 1:1.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send
