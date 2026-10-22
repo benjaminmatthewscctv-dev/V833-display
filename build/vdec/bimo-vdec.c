@@ -142,7 +142,7 @@ static void session(int fd)
             }
             pic_msg_t pm = { (uint32_t)pic->nWidth, (uint32_t)pic->nHeight, (uint32_t)pic->nLineStride, (uint32_t)pic->ePixelFormat, (uint32_t)pic->nBufId,
                              (uint32_t)pic->phyYBufAddr, (uint32_t)pic->phyCBufAddr, (uint32_t)pic->nLeftOffset, (uint32_t)pic->nTopOffset, (uint32_t)pic->nRightOffset, (uint32_t)pic->nBottomOffset };
-            if (send_msg(fd, T_PICTURE, &pm, sizeof pm, pic->nBufFd) != 0) break;
+            if (send_msg(fd, T_PICTURE, &pm, sizeof pm, pic->nBufFd > 0 ? pic->nBufFd : -1) != 0) break;   /* nBufFd is 0 for the decoder's own buffers: the IOMMU addresses are what the firmware uses */
             v.frames++; n_rep++; us_rep += dt;
             if (now_us() - t_report > 30000000) { logline("%d frames in 30 s, avg decode %lld us, %d errors, held %d", n_rep, n_rep ? us_rep / n_rep : 0, v.errors, v.nheld); t_report = now_us(); n_rep = 0; us_rep = 0; }
         } else if (h.type == T_RELEASE && h.len >= 4) {

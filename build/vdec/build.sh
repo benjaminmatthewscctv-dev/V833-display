@@ -34,10 +34,12 @@ cc -shared -Wl,-soname,libvdecoder.so -o "$OUT/libvdecoder.so" \
    "$SDK"/vdecoder/sbm/sbmStream.c "$SDK"/vdecoder/sbm/sbmFrameH265.c "$SDK"/vdecoder/sbm/sbmFrameH264.c \
    "$SDK"/vdecoder/sbm/sbmFrameBase.c \
    "$OUT/libcdc_base.so" "$OUT/libMemAdapter.so" "$PRE/libVE.so" "$PRE/libvideoengine.so" -ldl -lpthread
+python -I "$HERE/fixneeded.py" "$OUT/libMemAdapter.so" "$OUT/libvdecoder.so"
 for f in libVE.so libvideoengine.so libawmjpegplus.so libawh264.so; do cp -f "$PRE/$f" "$OUT/"; done; rm -f "$OUT/libawmjpeg.so"
 if [ -f "$HERE/bimo-vdec.c" ]; then
   echo "== bimo-vdec"
   cc -o "$OUT/bimo-vdec" "$HERE/bimo-vdec.c" "$OUT/libvdecoder.so" "$OUT/libMemAdapter.so" "$OUT/libcdc_base.so" "$PRE/libVE.so" "$PRE/libvideoengine.so" -lpthread -ldl -Wl,-rpath,/mnt/sd/bimo/vdec -Wl,-rpath,/tmp/vdec
+  python -I "$HERE/fixneeded.py" "$OUT/bimo-vdec"
 fi
 ls -la "$OUT" | awk '{print $5, $9}' | grep -v "^$"
 echo "BUILD OK -> $OUT"
