@@ -161,6 +161,9 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
     b.dst.format = G2D_FMT_ARGB8888; b.dst.use_phy_addr = 1; b.dst.laddr[0] = (unsigned int)dst_iommu;
     b.dst.width = dw; b.dst.height = dh;
     b.dst.clip_rect.x = cx; b.dst.clip_rect.y = cy; b.dst.clip_rect.w = cw; b.dst.clip_rect.h = ch;
+    /* write back + drop any CPU cache lines of the destination first (left by software frames / letterbox fills):
+     * a flush after the blit would otherwise push those stale lines over what the engine wrote (seen as a garbled top band) */
+    disp_ion_flush(dst, (unsigned long)dw * dh * 4);
     uint32_t t1 = tick_ms();
     disp_g2d_lock(); int r = ioctl(disp_g2d_fd(), G2D_CMD_BITBLT_H, (unsigned long)&b); int g2d_errno = errno; disp_g2d_unlock();
     g2d_ms = tick_ms() - t1;
