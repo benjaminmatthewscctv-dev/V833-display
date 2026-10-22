@@ -249,6 +249,7 @@ static void screen_watch(void)
     while (fgets(line, sizeof line, f)) { char *p = strstr(line, "lcd output"); if (p) { strncpy(cur, p, 63); cur[63] = 0; cur[strcspn(cur, "\n")] = 0; break; } }
     fclose(f);
     if (!cur[0]) strcpy(cur, "no lcd output line");
+    char *fps = strstr(cur, "fps:"); if (fps) *fps = 0;            /* the fps field changes every sample: not a state change */
     if (last[0] && strcmp(cur, last)) blog("screen: %s", cur);
     strncpy(last, cur, 63);
 }
