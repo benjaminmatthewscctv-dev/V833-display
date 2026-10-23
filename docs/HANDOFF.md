@@ -298,6 +298,16 @@ The Pi renderer now captures at 8 fps (`cyberdeck.yaml` display.fps); the displa
   `~/.icons/blank` and points the private labwc at it (`environment`: XCURSOR_THEME=blank).
 - GIGA deck_input 0.41 (watchdog + sender thread) is in AI-Cyberdeck with `giga/flash_deck_input.sh` for the Pi.
 
+## 8j. The screens swapped after a Pi reboot (2026-10-22 evening)
+After a cold boot the renderer's nested labwc and the desktop's labwc came up together and the sockets landed as
+wayland-0 = headless, wayland-1 = the 7-inch panel. `cyberdeck-front.service` had `WAYLAND_DISPLAY=wayland-0` hard-coded
+(the deck window landed on the hidden output and was streamed to the Nav display) and `display_map.py` took "the newest
+socket" (the kiosk map page landed full-screen on the 7-inch panel: "only the globe, no tabs"). Both now identify the
+compositor by its outputs: `front-launch.sh` picks the socket that drives a DSI/HDMI/DPI panel, `display_map.py` the one
+whose only output is HEADLESS-*. The front window's debug port (9230) and `--expose-gc` moved into front-launch.sh (the
+systemd drop-in is gone). Also from this boot: UNO Q `mcu_sensors` 1.0 only runs after `/opt/openocd/bin/arduino-reset.sh`
+(both reflash paths now do it), nav.py holds a lost fix for 5 s, the globe camera must be "chase" in gev.json.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send
