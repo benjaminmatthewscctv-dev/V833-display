@@ -238,7 +238,8 @@ the decoder runs as a separate musl helper:
   through the current firmware's `cmd=vdec`). If the RESULT line shows decodes with sane timing, flash the 1.1.0 build
   from this tree (`firmware/bimo`), which starts the helper at boot, and watch `--vdec-stat` + `--log`.
   Verified on the hardware (2026-10-22 morning): the V833 libVE accepts the chip; decode 2-3 ms; the G2D NV12 format is
-  **0x29** (g2d_fmt_enh YUV420UVC_U1V1U0V0; 0x4d hangs the engine for its 100 ms timeout, errno 1, nothing in dmesg;
+  **0x28** (2026-10-23 correction: 0x29 decodes but swaps Cb/Cr - blue came out yellow, cyan yellow, imagery teal/green;
+  proven by a Cb/Cr-swapped reference matching the output to the noise floor. 0x4d hangs the engine for its 100 ms timeout, errno 1, nothing in dmesg;
   `cfg vdec_fmt` overrides it live via `--set vdec_fmt=N`); the decoder's buffer fd (from the allocator's
   `ion_alloc_vir2fd`, added to the SDK) is imported through the firmware's own cedar handle; every G2D job runs under one
   lock with the flip rotation. The engine refuses JPEGs with 1x2 sampling on all three components (the display's own
@@ -322,6 +323,12 @@ the tiles to a box/corridor. On the Pi's chromium Cesium 1.138's clipping polygo
 and swapping collections per rebuild stops the render loop; clipping planes in ENU/ECEF frames kept or removed the whole
 scene (this tileset's clippingPlanesOriginMatrix sits at the Earth's centre). Pin it down on a desktop Cesium first.
 Parked, the repaint rate is the same (~8.5/s, the page is capped at 15): the gain, if any, shows while driving.
+
+## 8l. The colour cast was a chroma swap (2026-10-23)
+Benjamin's phone mirror showed blues as yellow; the globe's CYAN marker had always shown yellow. The G2D code 0x29 chosen on
+10-22 "because the dot looked yellow" swapped Cb/Cr. Fix: 0x28 (`vdec.c` default; `cfg vdec_fmt` live). The earlier
+"colours are faithful" check compared channel means, which a swap barely moves; compare per pixel against a Cb/Cr-swapped
+reference next time. The camera (AWB) path is separate and unaffected.
 
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
