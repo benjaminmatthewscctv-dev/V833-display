@@ -180,6 +180,32 @@ void view_mirror_shown(int visible)
     } else if (ui_is_fullscreen()) { ui_fullscreen(0); layout(0); }
 }
 
+/* Android-Auto-like takeover: a phone's screen mirror connecting takes the display (MIRROR view, full screen, fitted at
+ * its own proportions); when the phone goes, the view it interrupted comes back. Runs from the shell's slow tick for every
+ * view, so it works while the map or anything else is showing. Leaving the MIRROR view by hand is respected until the
+ * phone reconnects. */
+static int phone_full = 0, phone_prev = -1;
+void view_mirror_slow(void)
+{
+    mirror_src_t s[6]; int n = mirror_sources(s, 6); int phone = -1;
+    for (int k = 0; k < n; k++) if (!strcmp(s[k].role, "phone")) { phone = s[k].id; break; }
+    if (phone >= 0 && !phone_full) {
+        phone_full = 1; phone_prev = ui_current_view();
+        if (phone_prev != V_MIRROR) ui_show_view(V_MIRROR);
+        if (mirror_active() != phone) mirror_set_active(phone);
+        ui_fullscreen(1); layout(1); seen_gen = 0;
+        ui_toast("PHONE", "screen mirror, full screen (X to leave)", C_INFO);
+        blog("mirror: phone takeover from view %d", phone_prev);
+    } else if (phone < 0 && phone_full) {
+        phone_full = 0;
+        if (ui_current_view() == V_MIRROR) {
+            if (ui_is_fullscreen()) { ui_fullscreen(0); layout(0); }
+            if (phone_prev >= 0 && phone_prev != V_MIRROR) ui_show_view(phone_prev);
+        }
+        blog("mirror: phone gone, back to view %d", phone_prev);
+    }
+}
+
 void view_mirror_tick(void)
 {
     /* the cyberdeck's tab row: shown while its agent is on the hub; the lit tab follows the deck window (telemetry "window") */

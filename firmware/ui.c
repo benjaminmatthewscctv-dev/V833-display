@@ -26,7 +26,7 @@ extern volatile int g_dirty;      /* main.c: frame needed */
 
 static const view_def_t VIEWS[V_COUNT] = {
     { "DECK",   LV_SYMBOL_HOME,     view_deck_build,       view_deck_tick,   view_deck_slow,   NULL },
-    { "MIRROR", LV_SYMBOL_IMAGE,    view_mirror_build,     view_mirror_tick, NULL,             view_mirror_shown },
+    { "MIRROR", LV_SYMBOL_IMAGE,    view_mirror_build,     view_mirror_tick, view_mirror_slow,             view_mirror_shown },
     { "CAMS",   LV_SYMBOL_VIDEO,    view_cams_build,       view_cams_tick,   NULL,             view_cams_shown },
     { "RADAR",  LV_SYMBOL_WARNING,  view_radar_build,      view_radar_tick,  view_radar_slow,  NULL },
     { "GPS",    LV_SYMBOL_GPS,      view_gps_build,        view_gps_tick,    view_gps_slow,    view_gps_shown },

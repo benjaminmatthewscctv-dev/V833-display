@@ -45,6 +45,7 @@ extern lv_obj_t *g_views[V_COUNT];
 
 void view_deck_build(lv_obj_t *c);     void view_deck_tick(void);   void view_deck_slow(void);
 void view_mirror_build(lv_obj_t *c);   void view_mirror_tick(void); void view_mirror_shown(int v);
+void view_mirror_slow(void);           /* phone mirror takeover, from the shell's slow tick */
 void view_cams_build(lv_obj_t *c);     void view_cams_tick(void);   void view_cams_shown(int v);
 void view_radar_build(lv_obj_t *c);    void view_radar_tick(void);  void view_radar_slow(void);
 void view_gps_canvas(int *w, int *h);
