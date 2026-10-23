@@ -312,6 +312,17 @@ The UNO Q worker's boot watchdog reflashes from a PREBUILT image (`deckworker` u
 (`arduino-cli compile --jobs 2 -b arduino:zephyr:unoq --output-dir ~/mcu_build ~/cyberdeck-src/mcu_sensors`), or a crash
 reboot silently reverts the MCU (2026-10-23 morning: 1.0 -> 0.8, "no satellites" on the deck).
 
+## 8k. Corridor mode on the Pi's globe (2026-10-23)
+`gods-eye-view/deck/follow.js` (fork, branch cyberdeck) + MAP SET chips (`corridor auto|on|off`, width, `see N km`, `lean|full`
+detail; `nav.py` settings, carried in `/deck/pos`). What is ON: with a route guiding (or corridor "on"), the camera's far
+plane drops to far_m with fog closing the distance, tiles get coarser with distance (dynamic SSE) and away from the view
+centre (foveated), skipLevelOfDetail, fewer requests while moving; the embed always drops sky/sun/moon/atmosphere/HDR/FXAA/
+shadows/lighting. What is PARKED (`corr.clipBox`, debug port 9229, iframe origin 4173, `/tmp/cdp_frame_eval.py`): clipping
+the tiles to a box/corridor. On the Pi's chromium Cesium 1.138's clipping polygons never clip fragments (whole tiles only)
+and swapping collections per rebuild stops the render loop; clipping planes in ENU/ECEF frames kept or removed the whole
+scene (this tileset's clippingPlanesOriginMatrix sits at the Earth's centre). Pin it down on a desktop Cesium first.
+Parked, the repaint rate is the same (~8.5/s, the page is capped at 15): the gain, if any, shows while driving.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send
