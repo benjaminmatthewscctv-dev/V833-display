@@ -65,7 +65,7 @@ static void layout(int full)
 {
     if (full) {
         lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(dbar, LV_OBJ_FLAG_HIDDEN);
-        cur_w = UI_W; cur_h = UI_H;
+        cur_w = UI_W - RAIL_W; cur_h = UI_H;            /* full screen keeps the rail (ui_fullscreen(2)): views stay one tap away */
         lv_obj_set_pos(cv, 0, 0);
         lv_obj_clear_flag(exit_full, LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -83,7 +83,7 @@ static void layout(int full)
     lv_obj_align(navbar, LV_ALIGN_BOTTOM_RIGHT, -12, -8);
     seen_seq = 0;
 }
-static void full_cb(lv_event_t *e) { (void)e; ui_fullscreen(1); layout(1); }
+static void full_cb(lv_event_t *e) { (void)e; ui_fullscreen(2); layout(1); }
 static void exit_full_cb(lv_event_t *e) { (void)e; ui_fullscreen(0); layout(0); }
 
 void view_mirror_build(lv_obj_t *c)
@@ -193,8 +193,8 @@ void view_mirror_slow(void)
         phone_full = 1; phone_prev = ui_current_view();
         if (phone_prev != V_MIRROR) ui_show_view(V_MIRROR);
         if (mirror_active() != phone) mirror_set_active(phone);
-        ui_fullscreen(1); layout(1); seen_gen = 0;
-        ui_toast("PHONE", "screen mirror, full screen (X to leave)", C_INFO);
+        ui_fullscreen(2); layout(1); seen_gen = 0;
+        ui_toast("PHONE", "screen mirror (X or the rail to leave)", C_INFO);
         blog("mirror: phone takeover from view %d", phone_prev);
     } else if (phone < 0 && phone_full) {
         phone_full = 0;
