@@ -307,6 +307,10 @@ compositor by its outputs: `front-launch.sh` picks the socket that drives a DSI/
 whose only output is HEADLESS-*. The front window's debug port (9230) and `--expose-gc` moved into front-launch.sh (the
 systemd drop-in is gone). Also from this boot: UNO Q `mcu_sensors` 1.0 only runs after `/opt/openocd/bin/arduino-reset.sh`
 (both reflash paths now do it), nav.py holds a lost fix for 5 s, the globe camera must be "chase" in gev.json.
+The UNO Q worker's boot watchdog reflashes from a PREBUILT image (`deckworker` unit: `DECK_MCU_REFLASH=... arduino-cli upload
+--input-dir ~/mcu_build mcu_sensors`), not from source: keep `~/mcu_build` on the UNO Q rebuilt whenever the sketch changes
+(`arduino-cli compile --jobs 2 -b arduino:zephyr:unoq --output-dir ~/mcu_build ~/cyberdeck-src/mcu_sensors`), or a crash
+reboot silently reverts the MCU (2026-10-23 morning: 1.0 -> 0.8, "no satellites" on the deck).
 
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
