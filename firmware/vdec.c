@@ -23,7 +23,7 @@
 #define MAGIC    0x31434456u
 #define G2D_CMD_BITBLT_H 0x55
 #define G2D_FMT_ARGB8888 0
-#define G2D_FMT_NV12     0x29          /* g2d_fmt_enh G2D_FORMAT_YUV420UVC_U1V1U0V0 (NV21 = 0x28); overridable with cfg vdec_fmt */
+#define G2D_FMT_NV12     0x28          /* the decoder's NV12 (Cb first) wants g2d_fmt_enh 0x28 on this chip; 0x29 decodes too but swaps Cb/Cr (blue showed as yellow, the green cast). Overridable with cfg vdec_fmt */
 enum { T_FRAME = 1, T_RELEASE = 2, T_RESET = 3, T_PICTURE = 10, T_ERROR = 11, T_DROPPED = 12 };
 typedef struct { uint32_t magic, type, len; } hdr_t;
 typedef struct { uint32_t w, h, stride, fmt, bufId, phyY, phyC, left, top, right, bottom; } pic_msg_t;
@@ -171,8 +171,8 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
     /* G2D: NV12 (stride x h, IOMMU) -> ARGB8888 dst; source crop then resize to tw x th, placed at (ox, oy).
      * A negative origin (fill mode) is expressed as a source crop instead, so the destination rectangle stays inside. */
     g2d_blt_t b; memset(&b, 0, sizeof b);
-    int nv12 = g_cfg.vdec_fmt ? g_cfg.vdec_fmt : G2D_FMT_NV12;
-    b.src.format = pm.fmt == 5 ? nv12 - 1 : nv12; b.src.use_phy_addr = 1;
+    int nv12 = g_cfg.vdec_fmt ? g_cfg.vdec_fmt : G2D_FMT_NV12;      /* 0x28 for the decoder's NV12; its NV21 (fmt 5) is the other code */
+    b.src.format = pm.fmt == 5 ? (nv12 == 0x28 ? 0x29 : 0x28) : nv12; b.src.use_phy_addr = 1;
     b.src.laddr[0] = ybase; b.src.laddr[1] = cbase;
     b.src.width = pm.stride; b.src.height = pm.h;
     int sx = (int)pm.left, sy = (int)pm.top, scw = sw, sch = sh;
