@@ -79,11 +79,14 @@ static int jd_out(JDEC *jd, void *bitmap, JRECT *r)
 
 /* nearest-neighbour blit of stage (st_w x st_h RGB888) into dst (OW x OH),
  * letterboxed (fit) or cropped (fill); returns placed rect. */
+/* FILL only when the source has the canvas's orientation: a portrait phone screen on the landscape display is always fitted
+ * (pillarboxed) - filled, it would be a blown-up strip of the middle of the phone's screen */
+static int fill_for(int sw, int sh) { return fill_mode && sw > 0 && sh > 0 && ((sh > sw) == (OH > OW)); }
 static void blit_fit(uint32_t *dst, int *x0, int *y0, int *iw, int *ih)
 {
     int sw = st_w, sh = st_h;
     int dw, dh;
-    if (fill_mode) {   /* scale so the image covers the canvas, crop the excess */
+    if (fill_for(sw, sh)) {   /* scale so the image covers the canvas, crop the excess */
         if ((long)sw * OH > (long)sh * OW) { dh = OH; dw = (int)((long)sw * OH / sh); }
         else { dw = OW; dh = (int)((long)sh * OW / sw); }
     } else {
@@ -155,7 +158,7 @@ static int decode_frame(src_t *s, const uint8_t *jpg, size_t n)
         pthread_mutex_lock(&omx); int hcur = o_cur, hui = o_ui; pthread_mutex_unlock(&omx);
         int hw = 0; while (hw == hcur || hw == hui) hw++;
         int x0, y0, iw, ih, sw, sh;
-        if (obuf_iommu[hw] && vdec_decode_to(jpg, n, obuf[hw], obuf_iommu[hw], OW, OH, g_cfg.mirror_fit, &x0, &y0, &iw, &ih, &sw, &sh) == 0) {
+        if (obuf_iommu[hw] && vdec_decode_to(jpg, n, obuf[hw], obuf_iommu[hw], OW, OH, fill_for(s->pub.src_w, s->pub.src_h), &x0, &y0, &iw, &ih, &sw, &sh) == 0) {
             if (s->pub.src_w != sw || s->pub.src_h != sh) blog("mirror: %s frames %dx%d -> canvas %dx%d (hardware)", s->pub.name, sw, sh, OW, OH);
             s->pub.src_w = sw; s->pub.src_h = sh;
             o_writing = hw;

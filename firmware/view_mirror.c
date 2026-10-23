@@ -219,8 +219,10 @@ void view_mirror_tick(void)
                 if (s[i].id == act) lv_obj_add_state(tab_btn[i], LV_STATE_CHECKED); else lv_obj_clear_state(tab_btn[i], LV_STATE_CHECKED);
             } else lv_obj_add_flag(tab_btn[i], LV_OBJ_FLAG_HIDDEN);
         }
-        if (act < 0) { lv_obj_clear_flag(empty, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(empty); }
-        else lv_obj_add_flag(empty, LV_OBJ_FLAG_HIDDEN);
+        /* no source: the WAITING panel, and the canvas goes too (it kept the last frame of a source that had dropped, drawn
+         * under the panel - seen with the phone's mirror coming and going) */
+        if (act < 0) { lv_obj_clear_flag(empty, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(empty); lv_obj_add_flag(cv, LV_OBJ_FLAG_HIDDEN); }
+        else { lv_obj_add_flag(empty, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(cv, LV_OBJ_FLAG_HIDDEN); }
         char ip[24]; net_primary_ip(ip, sizeof ip);
         lv_label_set_text_fmt(empty_ip, "%s   :%d", ip, PORT_MIRROR);
         ui_mark_dirty();
