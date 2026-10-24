@@ -30,7 +30,7 @@ typedef struct src {
     uint32_t bytes_win, frames_win; uint32_t win_ms;
     pthread_mutex_t tx_mx;
     int used;
-    int h264_need_key, hello_w, hello_h;        /* H.264 source: frames are skipped until a key frame (asked for with a "keyframe" message) */
+    int h264_need_key, h264_nopic, hello_w, hello_h;   /* h264_nopic: decodes in a row that gave no picture */        /* H.264 source: frames are skipped until a key frame (asked for with a "keyframe" message) */
     uint32_t h264_ask_ms, h264_pic_ms;
 } src_t;
 
@@ -230,7 +230,7 @@ static void on_h264(src_t *s, const uint8_t *p, size_t n)
     if (active_id < 0 && strcmp(s->pub.role, "map")) { active_id = s->pub.id; list_gen++; }
     if (!(enabled && active_id == s->pub.id) || !vdec_ready()) { s->h264_need_key = 1; return; }
     if (s->h264_need_key && !(flags & 3)) {
-        if (tick_ms() - s->h264_ask_ms > 1000) { s->h264_ask_ms = tick_ms(); src_tx(s, 9, "{\"t\":\"keyframe\"}"); }
+        if (tick_ms() - s->h264_ask_ms > 2000) { s->h264_ask_ms = tick_ms(); src_tx(s, 9, "{\"t\":\"keyframe\"}"); }
         return;
     }
     if (flags & 2) s->h264_need_key = 0;
@@ -247,8 +247,11 @@ static void on_h264(src_t *s, const uint8_t *p, size_t n)
         pthread_mutex_lock(&omx);
         o_cur = hw; o_seq++; o_x0 = x0; o_y0 = y0; o_iw = iw; o_ih = ih;
         pthread_mutex_unlock(&omx);
-        s->pub.dec_ms = (int)(tick_ms() - t0); s->h264_pic_ms = tick_ms();
-    } else if (tick_ms() - s->h264_pic_ms > 1000 && tick_ms() - s->h264_ask_ms > 1000) {
+        s->pub.dec_ms = (int)(tick_ms() - t0); s->h264_pic_ms = tick_ms(); s->h264_nopic = 0;
+    } else if (++s->h264_nopic >= 5 && tick_ms() - s->h264_pic_ms > 1000 && tick_ms() - s->h264_ask_ms > 3000) {
+        /* only after several frames IN A ROW gave nothing: a still phone screen sends no frames, so "no picture for a
+         * second" alone fired after every pause, and each request restarts the phone's encoder (a stall, then blocky
+         * frames while its rate control ramps back up) */
         /* no picture for a second (the stream config or a key frame went by before this source was on screen, or the
          * decoder lost its place): ask for config + key frame again and skip ahead to it */
         s->h264_ask_ms = tick_ms(); s->h264_need_key = 1; src_tx(s, 9, "{\"t\":\"keyframe\"}");

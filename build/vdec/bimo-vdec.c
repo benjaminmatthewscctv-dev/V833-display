@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -141,19 +142,30 @@ static VideoPicture *vd_decode_h264(vd_t *v, int flags, const uint8_t *data, int
     if (v->waiting_key) { if (!(flags & 2)) return NULL; v->waiting_key = 0; }
     if (v->nheld >= INFLIGHT) { ReturnPicture(v->dec, v->held[0]); memmove(v->held, v->held + 1, sizeof v->held[0] * (INFLIGHT - 1)); v->nheld--; }
     if (vd_submit(v, data, len) != 0) { *err = 2; return NULL; }
-    /* the stream buffer's frame detector runs on its own thread and closes a frame when the next one starts: decode until a
-     * frame comes out or ~20 ms pass (asking once right after the submit found "no fullFrame" ~90 % of the time) */
+    /* the stream buffer's frame detector runs on its own thread: decode until a frame comes out or ~100 ms pass. The limit
+     * was 20 ms, but a 1448x720 frame takes 22-30 ms here, so the picture often came out one call late: a frame behind, and
+     * when the phone's screen went still its last frame stayed in the decoder (and a pause then looked like a lost stream,
+     * which asked the phone for a key frame and restarted its encoder: the blocky moments). */
+    static unsigned st_n, st_late, st_nopic, st_wsum, st_wmax;
+    struct timespec ta, tb; clock_gettime(CLOCK_MONOTONIC, &ta);
     int ret = VDECODE_RESULT_NO_BITSTREAM;
-    for (int i = 0; i < 40; i++) {
+    for (int i = 0; i < 200; i++) {
         ret = DecodeVideoStream(v->dec, 0, 0, 0, 0);
         if (ret == VDECODE_RESULT_FRAME_DECODED || ret == VDECODE_RESULT_KEYFRAME_DECODED) break;
         if (ret < 0) break;
         if (ret != VDECODE_RESULT_CONTINUE) usleep(500);
     }
+    clock_gettime(CLOCK_MONOTONIC, &tb);
+    unsigned wms = (unsigned)((tb.tv_sec - ta.tv_sec) * 1000 + (tb.tv_nsec - ta.tv_nsec) / 1000000);
     if (ret < 0) { *err = 100 - ret; v->waiting_key = 1; return NULL; }
     /* the newest finished picture; older ones go straight back (they would only add lag) */
     VideoPicture *pic = NULL, *p;
     while ((p = RequestPicture(v->dec, 0)) != NULL) { if (pic) ReturnPicture(v->dec, pic); pic = p; }
+    st_n++; st_wsum += wms; if (wms > st_wmax) st_wmax = wms;
+    if (ret != VDECODE_RESULT_FRAME_DECODED && ret != VDECODE_RESULT_KEYFRAME_DECODED) st_late++;   /* not decoded within the limit */
+    else if (!pic) st_nopic++;                                                                       /* decoded, but held back */
+    if (st_n >= 150) { logline("h264: %u frames, %u not decoded in time, %u decoded but no picture yet, wait avg %u ms max %u ms",
+                               st_n, st_late, st_nopic, st_wsum / st_n, st_wmax); st_n = st_late = st_nopic = st_wsum = st_wmax = 0; }
     if (!pic) return NULL;
     v->held[v->nheld++] = pic;
     return pic;
