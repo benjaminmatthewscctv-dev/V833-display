@@ -67,6 +67,8 @@ typedef struct {
     int sw, sh;                 /* the JPEG size the decoder was opened for */
     int codec;                  /* 1 = MJPEG, 2 = H.264 (the phone's second screen, decoded here instead of on the Pi) */
     uint8_t csd[512]; int csd_len; int waiting_key;
+    int64_t seq;                /* access units submitted (their pts): how far behind the picture that comes out is */
+    int64_t open_seq; int first_logged; int aud;   /* first picture after a (re)open: 1 access unit = no delay, 2 = one held back; aud: delimiter packets (file /mnt/sd/bimo/vdec/aud) */
 } vd_t;
 
 static int vd_open_codec(vd_t *v, int codec)
@@ -83,6 +85,11 @@ static int vd_open_codec(vd_t *v, int codec)
     if (codec == 2) {
         si.eCodecFormat = VIDEO_CODEC_FORMAT_H264; si.bIsFramePackage = 1;
         si.pCodecSpecificData = (char *)v->csd; si.nCodecSpecificDataLen = v->csd_len;
+        cfg.bNoBFrames = 1;     /* a screen-capture encoder sends no reordered frames. NOTE (2026-10-24): the prebuilt H.264 core
+                                 * still hands each picture out one frame late (first picture after 2 access units) - with this,
+                                 * Baseline profile, a delimiter after each frame (in-packet or as its own packet), the parameter
+                                 * sets after each frame; thumbnail mode broke decoding. The phone encoder repeats a frame ~100 ms
+                                 * after the last change, which pushes the final frame of a change out. */
     } else si.eCodecFormat = VIDEO_CODEC_FORMAT_MJPEG;
     cfg.eOutputPixelFormat = PIXEL_FORMAT_NV12;
     cfg.nVbvBufferSize = codec == 2 ? 2 * 1024 * 1024 : 1024 * 1024;
@@ -106,7 +113,23 @@ static int vd_submit(vd_t *v, const uint8_t *data, int len)
     if (blen >= len) memcpy(buf, data, len); else { memcpy(buf, data, blen); memcpy(ring, data + blen, len - blen); }
     VideoStreamDataInfo di; memset(&di, 0, sizeof di);
     di.pData = buf; di.nLength = len; di.bIsFirstPart = 1; di.bIsLastPart = 1;
-    return SubmitVideoStreamData(v->dec, &di, 0) ? -1 : 0;
+    di.nPts = ++v->seq; di.bValid = 1;
+    if (SubmitVideoStreamData(v->dec, &di, 0)) return -1;
+    /* this core starts decoding a submitted frame only once ANOTHER frame has been submitted (measured: the first picture
+     * after a decoder open came out after 2 access units, and every picture after that one frame late - with an access unit
+     * delimiter or the parameter sets appended inside the frame, too). So each H.264 frame is followed by a separate
+     * packet holding only an access unit delimiter: the real frame has its successor at once, and a delimiter has no
+     * picture in it to decode. */
+    if (v->codec == 2 && v->aud) {
+        static const uint8_t d[6] = { 0, 0, 0, 1, 0x09, 0xF0 };
+        if (RequestVideoStreamBuffer(v->dec, sizeof d, &buf, &blen, &ring, &rlen, 0) == 0 && blen + rlen >= (int)sizeof d) {
+            for (int i = 0; i < (int)sizeof d; i++) { if (i < blen) buf[i] = (char)d[i]; else ring[i - blen] = (char)d[i]; }
+            VideoStreamDataInfo dd; memset(&dd, 0, sizeof dd);
+            dd.pData = buf; dd.nLength = sizeof d; dd.bIsFirstPart = 1; dd.bIsLastPart = 1; dd.nPts = v->seq; dd.bValid = 1;
+            SubmitVideoStreamData(v->dec, &dd, 0);
+        }
+    }
+    return 0;
 }
 /* decode one JPEG; returns the picture (held until vd_release) or NULL; *err set on a decoder error */
 static VideoPicture *vd_decode(vd_t *v, const uint8_t *data, int len, int *err)
@@ -135,7 +158,7 @@ static VideoPicture *vd_decode_h264(vd_t *v, int flags, const uint8_t *data, int
         if (len > (int)sizeof v->csd) { *err = 4; return NULL; }
         int same = v->inited && v->codec == 2 && v->csd_len == len && !memcmp(v->csd, data, len);
         memcpy(v->csd, data, len); v->csd_len = len;
-        if (!same) { if (v->inited) vd_close(v); if (vd_open_codec(v, 2) != 0) { *err = 1; return NULL; } v->waiting_key = 1; logline("h264: stream config %d bytes, decoder open", len); }
+        if (!same) { if (v->inited) vd_close(v); if (vd_open_codec(v, 2) != 0) { *err = 1; return NULL; } v->waiting_key = 1; v->open_seq = v->seq; v->first_logged = 0; v->aud = access("/mnt/sd/bimo/vdec/aud", F_OK) == 0; logline("h264: delimiter packets %s", v->aud ? "on" : "off"); logline("h264: stream config %d bytes, decoder open", len); }
         return NULL;
     }
     if (!v->inited || v->codec != 2) return NULL;              /* no config yet: nothing to decode with */
@@ -146,7 +169,7 @@ static VideoPicture *vd_decode_h264(vd_t *v, int flags, const uint8_t *data, int
      * was 20 ms, but a 1448x720 frame takes 22-30 ms here, so the picture often came out one call late: a frame behind, and
      * when the phone's screen went still its last frame stayed in the decoder (and a pause then looked like a lost stream,
      * which asked the phone for a key frame and restarted its encoder: the blocky moments). */
-    static unsigned st_n, st_late, st_nopic, st_wsum, st_wmax;
+    static unsigned st_n, st_late, st_nopic, st_wsum, st_wmax, st_lag, st_lagmax;
     struct timespec ta, tb; clock_gettime(CLOCK_MONOTONIC, &ta);
     int ret = VDECODE_RESULT_NO_BITSTREAM;
     for (int i = 0; i < 200; i++) {
@@ -162,10 +185,13 @@ static VideoPicture *vd_decode_h264(vd_t *v, int flags, const uint8_t *data, int
     VideoPicture *pic = NULL, *p;
     while ((p = RequestPicture(v->dec, 0)) != NULL) { if (pic) ReturnPicture(v->dec, pic); pic = p; }
     st_n++; st_wsum += wms; if (wms > st_wmax) st_wmax = wms;
+    if (pic && !v->first_logged) { v->first_logged = 1; logline("h264: first picture after %d access unit(s) since the decoder opened", (int)(v->seq - v->open_seq)); }
+    if (pic) { unsigned lag = (unsigned)(v->seq - pic->nPts); st_lag += lag; if (lag > st_lagmax) st_lagmax = lag; }   /* 0 = the frame just sent */
     if (ret != VDECODE_RESULT_FRAME_DECODED && ret != VDECODE_RESULT_KEYFRAME_DECODED) st_late++;   /* not decoded within the limit */
     else if (!pic) st_nopic++;                                                                       /* decoded, but held back */
-    if (st_n >= 150) { logline("h264: %u frames, %u not decoded in time, %u decoded but no picture yet, wait avg %u ms max %u ms",
-                               st_n, st_late, st_nopic, st_wsum / st_n, st_wmax); st_n = st_late = st_nopic = st_wsum = st_wmax = 0; }
+    if (st_n >= 30) { logline("h264: %u frames, %u not decoded in time, %u decoded but no picture yet, wait avg %u ms max %u ms, picture behind by %u.%u frames avg (max %u)",
+                              st_n, st_late, st_nopic, st_wsum / st_n, st_wmax, st_lag / st_n, (st_lag * 10 / st_n) % 10, st_lagmax);
+                      st_n = st_late = st_nopic = st_wsum = st_wmax = st_lag = st_lagmax = 0; }
     if (!pic) return NULL;
     v->held[v->nheld++] = pic;
     return pic;
