@@ -442,18 +442,23 @@ static void paint(void)
     else lv_label_set_text_fmt(lbl_log, "%s\n%u rows this boot", log_path[0] ? log_path + 13 : "waiting for a fix", log_rows);
 }
 
+/* the deck's map stream onto the map canvas: from the view tick and from ui.c's 8 ms frame timer (see view_mirror_frame) */
+void view_gps_frame(void)
+{
+    if (!map_mode) return;
+    static int had = -2; int ms = mirror_map_source();
+    if (ms != had) { had = ms; map_apply(); }
+    if (ms >= 0) {
+        uint32_t seq; int x0, y0, iw, ih; uint32_t *b = mirror_frame(&seq, &x0, &y0, &iw, &ih);
+        if (b && seq != map_seq) { map_seq = seq; lv_canvas_set_buffer(map_cv, b, map_cw, map_ch, LV_COLOR_FORMAT_XRGB8888); lv_obj_invalidate(map_cv); ui_mark_dirty(); }
+    }
+}
+
 void view_gps_tick(void)
 {
     side_refresh();
     if (side_ta_lifted && !ui_keyboard_shown()) { side_ta_lifted = 0; lv_obj_align(side_ta, LV_ALIGN_TOP_LEFT, 0, 522); ui_mark_dirty(); }
-    if (map_mode) {
-        static int had = -2; int ms = mirror_map_source();
-        if (ms != had) { had = ms; map_apply(); }
-        if (ms >= 0) {
-            uint32_t seq; int x0, y0, iw, ih; uint32_t *b = mirror_frame(&seq, &x0, &y0, &iw, &ih);
-            if (b && seq != map_seq) { map_seq = seq; lv_canvas_set_buffer(map_cv, b, map_cw, map_ch, LV_COLOR_FORMAT_XRGB8888); lv_obj_invalidate(map_cv); ui_mark_dirty(); }
-        }
-    }
+    view_gps_frame();
     uint32_t now = tick_ms(), gen = hub_gps_gen();
     if (gen == seen_gen && hub_nav_gen() == seen_nav && now - last_paint < 1000) return;
     seen_gen = gen; seen_nav = hub_nav_gen(); last_paint = now;

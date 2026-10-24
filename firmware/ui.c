@@ -641,6 +641,15 @@ void ui_fullscreen(int on)
 int ui_is_fullscreen(void) { return fullscreen; }
 
 /* ---------------- timers ---------------- */
+/* video frames: checked every 8 ms so each decoded frame is shown on the next display refresh instead of on the 66 ms
+ * view tick (that tick capped the map and the mirror at 15 fps and made them judder). The check is a sequence compare. */
+static void frame_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (cur_view == V_MIRROR) view_mirror_frame();
+    else if (cur_view == V_GPS) view_gps_frame();
+}
+
 static void fast_tick(lv_timer_t *t)
 {
     (void)t;
@@ -751,6 +760,7 @@ void ui_build(void)
     build_keyboard(scr);
 
     lv_timer_create(fast_tick, 66, NULL);
+    lv_timer_create(frame_tick, 8, NULL);
     lv_timer_create(slow_tick, 1000, NULL);
     slow_tick(NULL);
     ui_show_view(V_DECK);

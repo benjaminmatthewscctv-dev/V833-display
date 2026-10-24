@@ -253,7 +253,13 @@ void view_mirror_tick(void)
         lv_label_set_text_fmt(empty_ip, "%s   :%d", ip, PORT_MIRROR);
         ui_mark_dirty();
     }
-    /* frame */
+    view_mirror_frame();
+}
+
+/* a new frame from the active source onto the canvas. Called from the view's tick AND from ui.c's frame timer (every 8 ms):
+ * picking frames up only on the 66 ms view tick capped the mirror at 15 fps and showed them out of step with their arrival */
+void view_mirror_frame(void)
+{
     uint32_t seq; int x0, y0, iw, ih;
     uint32_t *b = mirror_frame(&seq, &x0, &y0, &iw, &ih);
     if (b && seq != seen_seq) {
