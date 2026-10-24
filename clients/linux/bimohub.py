@@ -171,6 +171,8 @@ class HubClient:
             try:
                 s = socket.create_connection((host, self.port), timeout=5)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                try: s.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_USER_TIMEOUT", 18), 20000)   # unacked data > 20 s: the link is dead
+                except OSError: pass
                 s.settimeout(None)
             except OSError as e:
                 self._log("connect failed:", e)
@@ -189,7 +191,7 @@ class HubClient:
                 except Exception as e:  # noqa
                     self._log("on_connect error:", e)
             buf = b""
-            last_ping = time.time()
+            last_ping = last_rx = time.time()
             try:
                 s.settimeout(1.0)
                 while self._run:
@@ -197,6 +199,7 @@ class HubClient:
                         chunk = s.recv(4096)
                         if not chunk:
                             break
+                        last_rx = time.time()
                         buf += chunk
                         while b"\n" in buf:
                             line, buf = buf.split(b"\n", 1)
@@ -206,6 +209,9 @@ class HubClient:
                     if time.time() - last_ping > 10:
                         last_ping = time.time()
                         self.send({"t": "ping"})
+                    if time.time() - last_rx > 35:            # the display answers every ping: silence means it moved or died
+                        self._log("no reply from %s in 35 s: reconnecting" % host)
+                        break
             except OSError as e:
                 if self._run: self._log("link lost:", e)
             self._close()
