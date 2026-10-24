@@ -13,6 +13,10 @@ int  vdec_ready(void);                          /* 1 while the helper answers */
  * (fill=1) the destination; *x0,*y0,*iw,*ih describe the drawn rectangle. 0 ok, -1 = use the software path */
 int  vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long long dst_iommu, int dw, int dh, int fill,
                     int *x0, int *y0, int *iw, int *ih, int *src_w, int *src_h);
+/* one H.264 access unit (flags bit0 = config SPS/PPS, bit1 = key frame) through the helper; 0 = a picture was drawn into dst */
+int  vdec_decode_h264_to(int flags, const uint8_t *au, size_t n, uint32_t *dst, unsigned long long dst_iommu, int dw, int dh, int fill,
+                         int *x0, int *y0, int *iw, int *ih, int *src_w, int *src_h);
+void vdec_set_h264_size(int w, int h);          /* the H.264 source's real size (its hello): crops the decoder's padding */
 void vdec_status(char *out, int n);
 void vdec_retry(void);
 void vdec_dump_request(void);

@@ -30,7 +30,8 @@
 extern int ion_alloc_vir2fd(void *vir);     /* added to the SDK allocator: dma-buf fd of a decoder buffer */
 
 #define MAGIC 0x31434456u
-enum { T_FRAME = 1, T_RELEASE = 2, T_RESET = 3, T_PICTURE = 10, T_ERROR = 11, T_DROPPED = 12 };
+enum { T_FRAME = 1, T_RELEASE = 2, T_RESET = 3, T_H264 = 4, T_PICTURE = 10, T_ERROR = 11, T_DROPPED = 12 };
+/* T_H264 payload: 1 flag byte (bit0 = stream config: SPS/PPS, bit1 = key frame) + one H.264 access unit, Annex B */
 typedef struct { uint32_t magic, type, len; } hdr_t;
 typedef struct { uint32_t w, h, stride, fmt, bufId, phyY, phyC, left, top, right, bottom; } pic_msg_t;
 #define INFLIGHT 4
@@ -63,9 +64,11 @@ typedef struct {
     int inited, frames, errors;
     VideoPicture *held[INFLIGHT]; int nheld;
     int sw, sh;                 /* the JPEG size the decoder was opened for */
+    int codec;                  /* 1 = MJPEG, 2 = H.264 (the phone's second screen, decoded here instead of on the Pi) */
+    uint8_t csd[512]; int csd_len; int waiting_key;
 } vd_t;
 
-static int vd_open(vd_t *v)
+static int vd_open_codec(vd_t *v, int codec)
 {
     if (!v->memops) {
         v->memops = MemAdapterGetOpsS();
@@ -76,15 +79,19 @@ static int vd_open(vd_t *v)
     if (!v->dec) { logline("CreateVideoDecoder failed"); return -1; }
     VideoStreamInfo si; memset(&si, 0, sizeof si);
     VConfig cfg; memset(&cfg, 0, sizeof cfg);
-    si.eCodecFormat = VIDEO_CODEC_FORMAT_MJPEG;
+    if (codec == 2) {
+        si.eCodecFormat = VIDEO_CODEC_FORMAT_H264; si.bIsFramePackage = 1;
+        si.pCodecSpecificData = (char *)v->csd; si.nCodecSpecificDataLen = v->csd_len;
+    } else si.eCodecFormat = VIDEO_CODEC_FORMAT_MJPEG;
     cfg.eOutputPixelFormat = PIXEL_FORMAT_NV12;
-    cfg.nVbvBufferSize = 1024 * 1024;
+    cfg.nVbvBufferSize = codec == 2 ? 2 * 1024 * 1024 : 1024 * 1024;
     cfg.nDisplayHoldingFrameBufferNum = INFLIGHT;      /* pictures the firmware may hold while it blits */
     cfg.memops = v->memops;
     if (InitializeVideoDecoder(v->dec, &si, &cfg) != 0) { logline("InitializeVideoDecoder failed"); DestroyVideoDecoder(v->dec); v->dec = NULL; return -1; }
-    v->inited = 1; v->nheld = 0;
+    v->inited = 1; v->nheld = 0; v->codec = codec ? codec : 1;
     return 0;
 }
+static int vd_open(vd_t *v) { return vd_open_codec(v, 1); }
 static void vd_close(vd_t *v)
 {
     if (v->dec) { for (int i = 0; i < v->nheld; i++) ReturnPicture(v->dec, v->held[i]); v->nheld = 0; DestroyVideoDecoder(v->dec); v->dec = NULL; }
@@ -105,6 +112,7 @@ static VideoPicture *vd_decode(vd_t *v, const uint8_t *data, int len, int *err)
 {
     *err = 0;
     int jw = 0, jh = 0; jpeg_size(data, len, &jw, &jh);
+    if (v->inited && v->codec != 1) vd_close(v);
     if (v->inited && jw && (jw != v->sw || jh != v->sh)) { logline("frame size %dx%d -> %dx%d: reopening the decoder", v->sw, v->sh, jw, jh); vd_close(v); }
     if (!v->inited) { if (vd_open(v) != 0) { *err = 1; return NULL; } v->sw = jw; v->sh = jh; }
     if (v->nheld >= INFLIGHT) { ReturnPicture(v->dec, v->held[0]); memmove(v->held, v->held + 1, sizeof v->held[0] * (INFLIGHT - 1)); v->nheld--; }
@@ -113,6 +121,39 @@ static VideoPicture *vd_decode(vd_t *v, const uint8_t *data, int len, int *err)
     if (ret == VDECODE_RESULT_RESOLUTION_CHANGE) { logline("resolution change: reopening"); vd_close(v); if (vd_open(v) != 0 || vd_submit(v, data, len) != 0) { *err = 3; return NULL; } ret = DecodeVideoStream(v->dec, 0, 0, 0, 0); }
     if (ret != VDECODE_RESULT_KEYFRAME_DECODED && ret != VDECODE_RESULT_FRAME_DECODED && ret != VDECODE_RESULT_NO_FRAME_BUFFER) { *err = 100 + ret; return NULL; }
     VideoPicture *pic = RequestPicture(v->dec, 0);
+    if (!pic) return NULL;
+    v->held[v->nheld++] = pic;
+    return pic;
+}
+/* one H.264 access unit (flags: bit0 config, bit1 key frame). The config packet (SPS/PPS) opens a fresh decoder; until a key
+ * frame has arrived nothing is decoded. Returns a picture or NULL (none ready yet); *err set on a decoder error */
+static VideoPicture *vd_decode_h264(vd_t *v, int flags, const uint8_t *data, int len, int *err)
+{
+    *err = 0;
+    if (flags & 1) {
+        if (len > (int)sizeof v->csd) { *err = 4; return NULL; }
+        int same = v->inited && v->codec == 2 && v->csd_len == len && !memcmp(v->csd, data, len);
+        memcpy(v->csd, data, len); v->csd_len = len;
+        if (!same) { if (v->inited) vd_close(v); if (vd_open_codec(v, 2) != 0) { *err = 1; return NULL; } v->waiting_key = 1; logline("h264: stream config %d bytes, decoder open", len); }
+        return NULL;
+    }
+    if (!v->inited || v->codec != 2) return NULL;              /* no config yet: nothing to decode with */
+    if (v->waiting_key) { if (!(flags & 2)) return NULL; v->waiting_key = 0; }
+    if (v->nheld >= INFLIGHT) { ReturnPicture(v->dec, v->held[0]); memmove(v->held, v->held + 1, sizeof v->held[0] * (INFLIGHT - 1)); v->nheld--; }
+    if (vd_submit(v, data, len) != 0) { *err = 2; return NULL; }
+    /* the stream buffer's frame detector runs on its own thread and closes a frame when the next one starts: decode until a
+     * frame comes out or ~20 ms pass (asking once right after the submit found "no fullFrame" ~90 % of the time) */
+    int ret = VDECODE_RESULT_NO_BITSTREAM;
+    for (int i = 0; i < 40; i++) {
+        ret = DecodeVideoStream(v->dec, 0, 0, 0, 0);
+        if (ret == VDECODE_RESULT_FRAME_DECODED || ret == VDECODE_RESULT_KEYFRAME_DECODED) break;
+        if (ret < 0) break;
+        if (ret != VDECODE_RESULT_CONTINUE) usleep(500);
+    }
+    if (ret < 0) { *err = 100 - ret; v->waiting_key = 1; return NULL; }
+    /* the newest finished picture; older ones go straight back (they would only add lag) */
+    VideoPicture *pic = NULL, *p;
+    while ((p = RequestPicture(v->dec, 0)) != NULL) { if (pic) ReturnPicture(v->dec, pic); pic = p; }
     if (!pic) return NULL;
     v->held[v->nheld++] = pic;
     return pic;
@@ -141,6 +182,36 @@ static int send_msg(int fd, uint32_t type, const void *payload, uint32_t len, in
 }
 static int send_err(int fd, const char *text) { return send_msg(fd, T_ERROR, text, (uint32_t)strlen(text), -1); }
 
+/* the H.264 core writes YUV_MB32_420 (32x32-byte tiles, row-major across the 32-aligned width), its luma and chroma in
+ * separate buffers the firmware cannot map; G2D reads only linear NV12. The helper untiles into one of three shared-memory
+ * buffers (memfd: luma, then chroma at ws*h), returns the decoder's picture at once and sends that buffer as fmt 6. */
+#include <sys/mman.h>
+#include <sys/syscall.h>
+typedef struct { int fd; uint8_t *p; size_t len; } linbuf_t;
+static linbuf_t lin[3]; static int lin_next;
+static void detile_mb32(uint8_t *dst, const uint8_t *src, int ws, int rows)
+{
+    int tiles = ws / 32;
+    for (int y = 0; y < rows; y++) {
+        const uint8_t *t = src + (size_t)(y >> 5) * tiles * 1024 + (size_t)(y & 31) * 32;
+        uint8_t *d = dst + (size_t)y * ws;
+        for (int k = 0; k < tiles; k++) memcpy(d + k * 32, t + (size_t)k * 1024, 32);
+    }
+}
+static linbuf_t *lin_get(size_t need)
+{
+    linbuf_t *b = &lin[lin_next]; lin_next = (lin_next + 1) % 3;
+    if (b->len < need) {
+        if (b->p) munmap(b->p, b->len); if (b->fd > 0) close(b->fd);
+        b->fd = (int)syscall(385 /* memfd_create, arm */, "bimo-vdec-lin", 0);
+        if (b->fd < 0 || ftruncate(b->fd, (off_t)need) != 0) { b->fd = -1; b->len = 0; b->p = NULL; return NULL; }
+        b->p = mmap(0, need, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
+        if (b->p == MAP_FAILED) { close(b->fd); b->fd = -1; b->p = NULL; b->len = 0; return NULL; }
+        b->len = need;
+    }
+    return b;
+}
+
 static void session(int fd)
 {
     vd_t v; memset(&v, 0, sizeof v);
@@ -153,14 +224,33 @@ static void session(int fd)
         if (h.magic != MAGIC || h.len > 16 * 1024 * 1024) { logline("bad header, closing"); break; }
         if (h.len > cap) { free(frame); cap = h.len + 65536; frame = malloc(cap); }
         if (h.len && read_all(fd, frame, h.len) != 0) break;
-        if (h.type == T_FRAME) {
+        if (h.type == T_FRAME || h.type == T_H264) {
             long long t0 = now_us(); int err = 0;
-            VideoPicture *pic = vd_decode(&v, frame, (int)h.len, &err);
+            VideoPicture *pic = h.type == T_FRAME ? vd_decode(&v, frame, (int)h.len, &err)
+                                                  : (h.len >= 1 ? vd_decode_h264(&v, frame[0], frame + 1, (int)h.len - 1, &err) : NULL);
             long long dt = now_us() - t0;
             if (!pic) {
                 if (err) { char b[64]; snprintf(b, sizeof b, "decode error %d", err); send_err(fd, b); v.errors++; if (v.errors % 10 == 1) logline("%s", b); if (err >= 100) { vd_close(&v); } }
                 else send_msg(fd, T_DROPPED, NULL, 0, -1);
                 continue;
+            }
+            if (pic->ePixelFormat == PIXEL_FORMAT_YUV_MB32_420 && pic->pData0 && pic->pData1) {
+                int ws = ((pic->nLineStride > pic->nWidth ? pic->nLineStride : pic->nWidth) + 31) & ~31, hh = pic->nHeight;
+                size_t ylen = (size_t)ws * hh; linbuf_t *lb = lin_get(ylen + ylen / 2);
+                if (lb) {
+                    long long td = now_us();
+                    v.memops->flush_cache(pic->pData0, ws * ((hh + 31) & ~31));
+                    v.memops->flush_cache(pic->pData1, ws * ((hh / 2 + 31) & ~31));
+                    detile_mb32(lb->p, (const uint8_t *)pic->pData0, ws, hh);
+                    detile_mb32(lb->p + ylen, (const uint8_t *)pic->pData1, ws, hh / 2);
+                    pic_msg_t lm = { (uint32_t)pic->nWidth, (uint32_t)hh, (uint32_t)ws, (uint32_t)PIXEL_FORMAT_NV12, 0xFFFF0000u | (uint32_t)(lb - lin),
+                                     0, (uint32_t)ylen, (uint32_t)pic->nLeftOffset, (uint32_t)pic->nTopOffset, (uint32_t)pic->nRightOffset, (uint32_t)pic->nBottomOffset };
+                    vd_release(&v, (uint32_t)pic->nBufId);           /* the decoder gets its picture back at once */
+                    if (send_msg(fd, T_PICTURE, &lm, sizeof lm, lb->fd) != 0) break;
+                    v.frames++; n_rep++; us_rep += dt + (now_us() - td);
+                    if (now_us() - t_report > 30000000) { logline("%d frames in 30 s, avg decode+untile %lld us, %d errors", n_rep, n_rep ? us_rep / n_rep : 0, v.errors); t_report = now_us(); n_rep = 0; us_rep = 0; }
+                    continue;
+                }
             }
             pic_msg_t pm = { (uint32_t)pic->nWidth, (uint32_t)pic->nHeight, (uint32_t)pic->nLineStride, (uint32_t)pic->ePixelFormat, (uint32_t)pic->nBufId,
                              (uint32_t)pic->phyYBufAddr, (uint32_t)pic->phyCBufAddr, (uint32_t)pic->nLeftOffset, (uint32_t)pic->nTopOffset, (uint32_t)pic->nRightOffset, (uint32_t)pic->nBottomOffset };

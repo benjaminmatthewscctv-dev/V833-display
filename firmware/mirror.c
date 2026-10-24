@@ -30,6 +30,8 @@ typedef struct src {
     uint32_t bytes_win, frames_win; uint32_t win_ms;
     pthread_mutex_t tx_mx;
     int used;
+    int h264_need_key, hello_w, hello_h;        /* H.264 source: frames are skipped until a key frame (asked for with a "keyframe" message) */
+    uint32_t h264_ask_ms, h264_pic_ms;
 } src_t;
 
 static src_t srcs[MAX_SRC];
@@ -210,6 +212,49 @@ static void src_tx(src_t *s, uint8_t type, const char *json)
     pthread_mutex_unlock(&s->tx_mx);
 }
 
+/* type 9: one H.264 access unit from a source (flag byte + Annex B): the phone's second screen, decoded by the video engine.
+ * Only the hardware path can show it. A source that is not on screen is not decoded; when it comes on screen its next
+ * key frame is asked for (message 9 {"t":"keyframe"}), and frames are skipped until it arrives. */
+static void on_h264(src_t *s, const uint8_t *p, size_t n)
+{
+    if (n < 2) return;
+    int flags = p[0];
+    s->pub.frames++; s->frames_win++; s->bytes_win += (uint32_t)n;
+    s->pub.last_ms = tick_ms();
+    if (s->pub.last_ms - s->win_ms >= 1000) {
+        uint32_t dt = s->pub.last_ms - s->win_ms;
+        s->pub.fps_x10 = (int)(s->frames_win * 10000u / dt);
+        s->pub.kbps = (int)((uint64_t)s->bytes_win * 8u / dt);
+        s->frames_win = 0; s->bytes_win = 0; s->win_ms = s->pub.last_ms;
+    }
+    if (active_id < 0 && strcmp(s->pub.role, "map")) { active_id = s->pub.id; list_gen++; }
+    if (!(enabled && active_id == s->pub.id) || !vdec_ready()) { s->h264_need_key = 1; return; }
+    if (s->h264_need_key && !(flags & 3)) {
+        if (tick_ms() - s->h264_ask_ms > 1000) { s->h264_ask_ms = tick_ms(); src_tx(s, 9, "{\"t\":\"keyframe\"}"); }
+        return;
+    }
+    if (flags & 2) s->h264_need_key = 0;
+    uint32_t t0 = tick_ms();
+    pthread_mutex_lock(&omx); int hcur = o_cur, hui = o_ui; pthread_mutex_unlock(&omx);
+    int hw = 0; while (hw == hcur || hw == hui) hw++;
+    int x0, y0, iw, ih, sw, sh;
+    if (!obuf_iommu[hw]) return;
+    vdec_set_h264_size(s->hello_w, s->hello_h);
+    if (vdec_decode_h264_to(flags, p + 1, n - 1, obuf[hw], obuf_iommu[hw], OW, OH, fill_for(s->pub.src_w, s->pub.src_h), &x0, &y0, &iw, &ih, &sw, &sh) == 0) {
+        if (s->pub.src_w != sw || s->pub.src_h != sh) blog("mirror: %s H.264 %dx%d -> canvas %dx%d", s->pub.name, sw, sh, OW, OH);
+        s->pub.src_w = sw; s->pub.src_h = sh;
+        o_writing = hw;
+        pthread_mutex_lock(&omx);
+        o_cur = hw; o_seq++; o_x0 = x0; o_y0 = y0; o_iw = iw; o_ih = ih;
+        pthread_mutex_unlock(&omx);
+        s->pub.dec_ms = (int)(tick_ms() - t0); s->h264_pic_ms = tick_ms();
+    } else if (tick_ms() - s->h264_pic_ms > 1000 && tick_ms() - s->h264_ask_ms > 1000) {
+        /* no picture for a second (the stream config or a key frame went by before this source was on screen, or the
+         * decoder lost its place): ask for config + key frame again and skip ahead to it */
+        s->h264_ask_ms = tick_ms(); s->h264_need_key = 1; src_tx(s, 9, "{\"t\":\"keyframe\"}");
+    }
+}
+
 static void on_frame(src_t *s, const uint8_t *jpg, size_t n)
 {
     s->pub.frames++; s->frames_win++; s->bytes_win += (uint32_t)n;
@@ -233,6 +278,7 @@ static void on_hello(src_t *s, const char *json, size_t n)
     json_str(&d, json_get(&d, 0, "role"), b, sizeof b); if (b[0]) strncpy(s->pub.role, b, 15);
     s->pub.src_w = json_int(&d, json_get(&d, 0, "w"), 0);
     s->pub.src_h = json_int(&d, json_get(&d, 0, "h"), 0);
+    s->hello_w = s->pub.src_w; s->hello_h = s->pub.src_h;
     s->pub.touch = json_bool(&d, json_get(&d, 0, "touch"), 0);
     char ack[160];
     snprintf(ack, sizeof ack, "{\"t\":\"ack\",\"w\":%d,\"h\":%d,\"name\":\"%s\",\"ver\":\"%s\"}", OW, OH, g_cfg.hostname, BIMO_VERSION);
@@ -254,6 +300,7 @@ static size_t parse_framed(src_t *s)
         uint8_t type = h[4]; uint8_t *p = h + 12;
         switch (type) {
         case 1: on_frame(s, p, len); break;
+        case 9: on_h264(s, p, len); break;
         case 2: on_hello(s, (const char *)p, len); break;
         case 3: src_tx(s, 7, "{\"t\":\"pong\"}"); break;
         default: break;

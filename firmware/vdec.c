@@ -24,7 +24,7 @@
 #define G2D_CMD_BITBLT_H 0x55
 #define G2D_FMT_ARGB8888 0
 #define G2D_FMT_NV12     0x28          /* the decoder's NV12 (Cb first) wants g2d_fmt_enh 0x28 on this chip; 0x29 decodes too but swaps Cb/Cr (blue showed as yellow, the green cast). Overridable with cfg vdec_fmt */
-enum { T_FRAME = 1, T_RELEASE = 2, T_RESET = 3, T_PICTURE = 10, T_ERROR = 11, T_DROPPED = 12 };
+enum { T_FRAME = 1, T_RELEASE = 2, T_RESET = 3, T_H264 = 4, T_PICTURE = 10, T_ERROR = 11, T_DROPPED = 12 };
 typedef struct { uint32_t magic, type, len; } hdr_t;
 typedef struct { uint32_t w, h, stride, fmt, bufId, phyY, phyC, left, top, right, bottom; } pic_msg_t;
 typedef struct { int x, y; unsigned int w, h; } g2d_rect_t;
@@ -118,20 +118,42 @@ static void *start_thread(void *a)
 void vdec_start(void) { if (!g_cfg.vdec) { blog("vdec: off (cfg vdec=0)"); return; } pthread_t th; pthread_create(&th, NULL, start_thread, NULL); pthread_detach(th); }
 int  vdec_ready(void) { return ready; }
 
+static int decode_common(int type, int flags, const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long long dst_iommu, int dw, int dh, int fill,
+                         int *x0, int *y0, int *iw, int *ih, int *src_w, int *src_h);
+/* the H.264 core writes YUV_MB32_420 (format 7): each plane in 32x32-byte tiles, tiles row-major across the 32-aligned
+ * width. G2D reads only linear NV12, so the copy step untiles: 32 bytes at a time into a plane of stride ws. */
+static int h264_cw, h264_ch;          /* the size the H.264 source announced (its hello): the decoder pads to 16 and reports no crop */
+void vdec_set_h264_size(int w, int h) { h264_cw = w; h264_ch = h; }
+static void detile_mb32(uint8_t *dst, const uint8_t *src, int ws, int rows)
+{
+    int tiles = ws / 32;
+    for (int y = 0; y < rows; y++) {
+        const uint8_t *t = src + (size_t)(y >> 5) * tiles * 1024 + (size_t)(y & 31) * 32;
+        uint8_t *d = dst + (size_t)y * ws;
+        for (int k = 0; k < tiles; k++) memcpy(d + k * 32, t + (size_t)k * 1024, 32);
+    }
+}
 int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long long dst_iommu, int dw, int dh, int fill,
                    int *x0, int *y0, int *iw, int *ih, int *src_w, int *src_h)
+{ return decode_common(T_FRAME, -1, jpg, n, dst, dst_iommu, dw, dh, fill, x0, y0, iw, ih, src_w, src_h); }
+int vdec_decode_h264_to(int flags, const uint8_t *au, size_t n, uint32_t *dst, unsigned long long dst_iommu, int dw, int dh, int fill,
+                        int *x0, int *y0, int *iw, int *ih, int *src_w, int *src_h)
+{ return decode_common(T_H264, flags, au, n, dst, dst_iommu, dw, dh, fill, x0, y0, iw, ih, src_w, src_h); }
+static int decode_common(int type, int flags, const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long long dst_iommu, int dw, int dh, int fill,
+                         int *x0, int *y0, int *iw, int *ih, int *src_w, int *src_h)
 {
     if (!ready || disp_g2d_fd() < 0 || !dst_iommu) return -1;
     if (off_until && (int32_t)(tick_ms() - off_until) < 0) return -1;
     pthread_mutex_lock(&mx);
     uint32_t t0 = tick_ms();
-    hdr_t h = { MAGIC, T_FRAME, (uint32_t)n };
-    if (send_all(sfd, &h, sizeof h) != 0 || send_all(sfd, jpg, n) != 0) { snprintf(last_err, sizeof last_err, "send failed"); disconnect(); fails++; pthread_mutex_unlock(&mx); return -1; }
+    hdr_t h = { MAGIC, (uint32_t)type, (uint32_t)n + (flags >= 0 ? 1 : 0) };
+    uint8_t fb = (uint8_t)(flags < 0 ? 0 : flags);
+    if (send_all(sfd, &h, sizeof h) != 0 || (flags >= 0 && send_all(sfd, &fb, 1) != 0) || send_all(sfd, jpg, n) != 0) { snprintf(last_err, sizeof last_err, "send failed"); disconnect(); fails++; pthread_mutex_unlock(&mx); return -1; }
     hdr_t rh; char payload[256]; int pfd = -1;
     if (recv_msg(sfd, &rh, payload, sizeof payload, &pfd) != 0) { snprintf(last_err, sizeof last_err, "no answer"); disconnect(); fails++; pthread_mutex_unlock(&mx); return -1; }
     if (rh.type != T_PICTURE) {
-        if (rh.type == T_ERROR) { snprintf(last_err, sizeof last_err, "%.*s", (int)(rh.len < 63 ? rh.len : 63), payload); fails++; }
-        else drops++;
+        if (rh.type == T_ERROR) { snprintf(last_err, sizeof last_err, "%.*s", (int)(rh.len < 63 ? rh.len : 63), payload); if (type != T_H264) fails++; }
+        else drops++;                              /* H.264: the stream config / frames before the first key frame give no picture */
         if (pfd >= 0) close(pfd);
         pthread_mutex_unlock(&mx); return -1;
     }
@@ -141,7 +163,22 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
     if (g_cfg.vdec_import && pfd >= 0 && disp_ion_import(pfd, &src_iommu) == 0) { imported = 1; imports++; }
     else src_iommu = pm.phyY;
     unsigned int ybase = (unsigned int)src_iommu, cbase = ybase + (pm.phyC && pm.phyC > pm.phyY ? pm.phyC - pm.phyY : pm.stride * pm.h);
-    if (g_cfg.vdec_copy && pfd >= 0) {           /* CPU copy of the picture into our own buffer; G2D reads that instead */
+    if (pm.fmt == 7 && pfd >= 0) {                 /* tiled (H.264): untile into our own linear NV12 buffer, always */
+        int ws = (int)(((pm.stride > pm.w ? pm.stride : pm.w) + 31) & ~31u), hs = (int)((pm.h + 31) & ~31u), hc = (int)((pm.h / 2 + 31) & ~31u);
+        unsigned long coff = cbase - ybase, map = coff + (unsigned long)ws * hc, ylen = (unsigned long)ws * pm.h, need = ylen + ylen / 2 + 4096;
+        (void)hs;
+        if (cp_src.len < need) { disp_ion_buf_free(&cp_src); disp_ion_buf_alloc(&cp_src, need); }
+        uint8_t *m = cp_src.cpu ? mmap(0, map, PROT_READ, MAP_SHARED, pfd, 0) : MAP_FAILED;
+        if (m != MAP_FAILED) {
+            uint32_t tc = tick_ms();
+            detile_mb32((uint8_t *)cp_src.cpu, m, ws, (int)pm.h);
+            detile_mb32((uint8_t *)cp_src.cpu + ylen, m + coff, ws, (int)pm.h / 2);
+            munmap(m, map);
+            disp_ion_flush(cp_src.cpu, ylen + ylen / 2);
+            ybase = (unsigned int)cp_src.iommu; cbase = ybase + ylen; pm.stride = (uint32_t)ws; pm.fmt = 6;
+            copy_ms = tick_ms() - tc; copies++;
+        } else { if (pfd >= 0) close(pfd); pthread_mutex_unlock(&mx); return -1; }
+    } else if (g_cfg.vdec_copy && pfd >= 0) {     /* CPU copy of the picture into our own buffer; G2D reads that instead */
         unsigned long ylen = (unsigned long)pm.stride * pm.h, coff = cbase - ybase, need = ylen + ylen / 2 + 4096;
         if (cp_src.len < need) { disp_ion_buf_free(&cp_src); disp_ion_buf_alloc(&cp_src, need); }
         uint8_t *m = cp_src.cpu ? mmap(0, coff + ylen / 2, PROT_READ, MAP_SHARED, pfd, 0) : MAP_FAILED;
@@ -158,6 +195,9 @@ int vdec_decode_to(const uint8_t *jpg, size_t n, uint32_t *dst, unsigned long lo
     int pw = (int)(pm.right - pm.left), ph = (int)(pm.bottom - pm.top);
     int crop_ok = pm.left == 0 && pm.top == 0 && pw > 0 && ph > 0 && pw <= (int)pm.w && ph <= (int)pm.h && (int)pm.w - pw < 16 && (int)pm.h - ph < 16;
     if (!crop_ok) { pm.left = 0; pm.top = 0; pm.right = pm.w; pm.bottom = pm.h; pw = (int)pm.w; ph = (int)pm.h; }
+    if (type == T_H264 && h264_cw > 0 && h264_ch > 0 && h264_cw <= pw && h264_ch <= ph && pw - h264_cw < 32 && ph - h264_ch < 32) {
+        pw = h264_cw; ph = h264_ch; pm.right = pm.left + pw; pm.bottom = pm.top + ph;
+    }
     *src_w = pw; *src_h = ph;
     int sw = pw, sh = ph;
     /* fit / fill scaling into dw x dh */
