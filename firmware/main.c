@@ -323,13 +323,39 @@ static int gt_cfg_write(uint8_t *c)
     if (gt_cfg_read(back) < 0) return -2;
     return memcmp(back, c, GT_CFG_LEN) == 0 ? 0 : -3;
 }
+/* a config worth keeping: a version and a real output resolution. An all-zero block passes the checksum (seen 2026-10-25:
+ * "cfg ver 0x00 res 0x0" - the sensitivity profile was then written on top of it and the panel stopped reporting touches) */
+static int gt_cfg_valid(const uint8_t *c)
+{
+    int xr = c[1] | (c[2] << 8), yr = c[3] | (c[4] << 8);
+    return c[0] != 0 && xr >= 100 && xr <= 4096 && yr >= 100 && yr <= 4096;
+}
+static int gt_factory(uint8_t *fac)
+{
+    int fd = open(GT_CFG_BAK, O_RDONLY); if (fd < 0) return -1;
+    int n = read(fd, fac, GT_CFG_LEN); close(fd);
+    return n == GT_CFG_LEN && gt_cfg_valid(fac) ? 0 : -2;
+}
 static void gt_cfg_init(void)
 {
-    if (gt_cfg_read(g_gtcfg) != 0) { blog("touch: config read failed (checksum?)"); return; }
+    int rd = gt_cfg_read(g_gtcfg);
+    if (rd == 0 && !gt_cfg_valid(g_gtcfg)) {
+        /* the chip holds a broken config (or answered with zeros): put the factory one back */
+        uint8_t fac[GT_CFG_LEN + 2];
+        blog("touch: chip config invalid (ver 0x%02x res %dx%d)", g_gtcfg[0], g_gtcfg[1] | (g_gtcfg[2] << 8), g_gtcfg[3] | (g_gtcfg[4] << 8));
+        if (gt_factory(fac) == 0) {
+            int r = gt_cfg_write(fac);
+            if (r == -3) { fac[0] = (uint8_t)(fac[0] + 1); r = gt_cfg_write(fac); }
+            blog("touch: factory config restored (%d)", r);
+            rd = gt_cfg_read(g_gtcfg);
+        } else blog("touch: no valid factory config in " GT_CFG_BAK);
+    }
+    if (rd != 0) { blog("touch: config read failed (checksum?)"); return; }
+    if (!gt_cfg_valid(g_gtcfg)) { blog("touch: config still invalid, leaving it alone"); return; }
     g_gtcfg_ok = 1;
     blog("touch: cfg ver 0x%02x res %dx%d touch_level %d leave_level %d",
          g_gtcfg[0], g_gtcfg[1] | (g_gtcfg[2] << 8), g_gtcfg[3] | (g_gtcfg[4] << 8), g_gtcfg[0x8053 - GT_CFG_BASE], g_gtcfg[0x8054 - GT_CFG_BASE]);
-    if (!file_exists(GT_CFG_BAK)) {                     /* keep the factory config once, for restore */
+    if (!file_exists(GT_CFG_BAK) && gt_cfg_valid(g_gtcfg)) {   /* keep the factory config once, for restore */
         int fd = open(GT_CFG_BAK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) { write(fd, g_gtcfg, GT_CFG_LEN); close(fd); sync(); blog("touch: factory config saved to " GT_CFG_BAK); }
     }
@@ -338,9 +364,11 @@ static void gt_cfg_init(void)
 int touch_set_sensitivity(int hi)
 {
     if (!g_gtcfg_ok) return -1;
-    uint8_t fac[GT_CFG_LEN]; int fd = open(GT_CFG_BAK, O_RDONLY);
-    if (fd < 0 || read(fd, fac, GT_CFG_LEN) != GT_CFG_LEN) { if (fd >= 0) close(fd); memcpy(fac, g_gtcfg, GT_CFG_LEN); } else close(fd);
-    uint8_t c[GT_CFG_LEN + 2]; memcpy(c, g_gtcfg, sizeof c);
+    uint8_t fac[GT_CFG_LEN];
+    if (gt_factory(fac) != 0) memcpy(fac, g_gtcfg, GT_CFG_LEN);
+    if (!gt_cfg_valid(fac)) { blog("touch: no valid config to base the sensitivity on"); return -1; }
+    /* build from the factory config, not from what was last read off the chip: a bad read must never be written back */
+    uint8_t c[GT_CFG_LEN + 2]; memcpy(c, fac, GT_CFG_LEN); c[0] = g_gtcfg[0] > fac[0] ? g_gtcfg[0] : fac[0];
     int tl = fac[0x8053 - GT_CFG_BASE], ll = fac[0x8054 - GT_CFG_BASE];
     /* factory: 20 ms scan (0x8056=0x0f), first-touch filter 3 frames (0x8050 bits 7:6),
      * low-power after 3 s (0x8055). Together a tap had to last >60 ms to be reported at
@@ -352,8 +380,10 @@ int touch_set_sensitivity(int hi)
         filt = (filt & 0x3f) > 4 ? 4 : (filt & 0x3f);     /* first-touch filter 0, normal filter <= 4 */
         rate = 0x00; lp = 0x0f;
     }
-    if (c[0x8053 - GT_CFG_BASE] == tl && c[0x8054 - GT_CFG_BASE] == ll && c[0x8050 - GT_CFG_BASE] == filt &&
-        c[0x8056 - GT_CFG_BASE] == rate && c[0x8055 - GT_CFG_BASE] == lp) { blog("touch: sensitivity already %s", hi ? "high" : "normal"); return 0; }
+    const uint8_t *cur = g_gtcfg;                       /* what the chip holds now */
+    if (gt_cfg_valid(cur) && !memcmp(cur + 1, fac + 1, 4) &&
+        cur[0x8053 - GT_CFG_BASE] == tl && cur[0x8054 - GT_CFG_BASE] == ll && cur[0x8050 - GT_CFG_BASE] == filt &&
+        cur[0x8056 - GT_CFG_BASE] == rate && cur[0x8055 - GT_CFG_BASE] == lp) { blog("touch: sensitivity already %s", hi ? "high" : "normal"); return 0; }
     c[0x8053 - GT_CFG_BASE] = (uint8_t)tl; c[0x8054 - GT_CFG_BASE] = (uint8_t)ll;
     c[0x8050 - GT_CFG_BASE] = (uint8_t)filt; c[0x8056 - GT_CFG_BASE] = (uint8_t)rate; c[0x8055 - GT_CFG_BASE] = (uint8_t)lp;
     int r = gt_cfg_write(c);
