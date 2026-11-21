@@ -13,7 +13,7 @@
 #include "lvgl/lvgl.h"
 #include "camera.h"
 
-#define BIMO_VERSION      "1.3.0"
+#define BIMO_VERSION      "1.4.0"
 #define BIMO_NAME         "BIMO-DISPLAY"
 
 /* logical UI geometry (landscape) */
@@ -80,6 +80,7 @@ void      ui_set_cam_pause_for_view(void);
 enum { V_DECK = 0, V_MIRROR, V_CAMS, V_RADAR, V_GPS, V_BIMO, V_CYBERDECK, V_STUDIO, V_SYSTEM, V_COUNT };
 
 /* ---------- persisted settings (sysmon.c) ---------- */
+#define NAV_PLACES 6
 typedef struct {
     char wifi_mode[8];      /* "ap" | "sta" | "off" */
     char ap_ssid[33];
@@ -112,7 +113,9 @@ typedef struct {
     char  update_key[48];   /* shared secret for wireless updates on PORT_UPDATE (empty = updates disabled) */
     int   cam_standby;      /* 1 (default) = a camera nobody looks at is closed (sensor off); 0 = it keeps streaming without conversion, as before 1.2.0 (fallback if the driver dislikes being reopened) */
     int   ui_click;         /* 1 = a short tick from the speaker when a rail button or HOME tile is selected (default off) */
-    char  nav_recent[4][64];/* the last destinations sent to the deck's navigation, newest first: one-tap GO TO buttons on HOME */
+    char  nav_recent[NAV_PLACES][64];   /* the last lookups (destinations sent to the deck's navigation from here), newest first */
+    char  nav_fav[NAV_PLACES][64];      /* saved favourites, in the order they were saved: HOME shows the first three, PLACES all */
+    int   front_cam;        /* 0 = the front camera is switched off: it never starts, not even in the CAMS view (default 1) */
     int   gps_full;         /* GPS view MAP mode: 1 = the map fills the whole screen (rail + top bar hidden), 0 = beside the readout */
     cam_params_t cam[2];    /* 0 front, 1 rear */
 } bimo_cfg_t;

@@ -75,15 +75,41 @@ static void src_cb(lv_event_t *e)
 static void log_cb(lv_event_t *e) { (void)e; g_cfg.gps_log = lv_obj_has_state(btn_log, LV_STATE_CHECKED); cfg_save(); }
 static void reset_cb(lv_event_t *e) { (void)e; trip_m = 0; max_mph = 0; moving_s = 0; speed_sum = 0; speed_n = 0; have_last = 0; seen_gen = 0; }
 
-/* the last four destinations, newest first (cfg nav_recent0..3): HOME shows them as one-tap GO TO buttons */
+/* Places. Lookups: the last NAV_PLACES destinations sent from the display, newest first (cfg nav_recent0..5).
+ * Favourites: up to NAV_PLACES saved from the lookups on HOME's PLACES page (cfg nav_fav0..5). Both are plain texts,
+ * handed back to the deck's navigation exactly as they were typed. */
+static uint32_t places_g = 1;
+uint32_t places_gen(void) { return places_g; }
 static void nav_recent_add(const char *txt)
 {
     char keep[64]; snprintf(keep, sizeof keep, "%.63s", txt);        /* txt may be one of the entries about to move */
-    int at = 3; for (int i = 0; i < 4; i++) if (!strcasecmp(g_cfg.nav_recent[i], keep)) { at = i; break; }
+    int at = NAV_PLACES - 1; for (int i = 0; i < NAV_PLACES; i++) if (!strcasecmp(g_cfg.nav_recent[i], keep)) { at = i; break; }
     if (at == 0) return;
     for (int i = at; i > 0; i--) memcpy(g_cfg.nav_recent[i], g_cfg.nav_recent[i - 1], sizeof g_cfg.nav_recent[0]);
     memcpy(g_cfg.nav_recent[0], keep, sizeof keep);
-    cfg_save();
+    places_g++; cfg_save();
+}
+int places_is_fav(const char *txt)
+{
+    for (int i = 0; i < NAV_PLACES; i++) if (g_cfg.nav_fav[i][0] && !strcasecmp(g_cfg.nav_fav[i], txt)) return 1;
+    return 0;
+}
+int places_fav_add(const char *txt)
+{
+    if (!txt || !txt[0]) return -1;
+    if (places_is_fav(txt)) return 1;
+    for (int i = 0; i < NAV_PLACES; i++) if (!g_cfg.nav_fav[i][0]) {
+        snprintf(g_cfg.nav_fav[i], sizeof g_cfg.nav_fav[i], "%.63s", txt);
+        places_g++; cfg_save(); return 0;
+    }
+    return -1;
+}
+void places_fav_remove(int i)
+{
+    if (i < 0 || i >= NAV_PLACES || !g_cfg.nav_fav[i][0]) return;
+    for (; i < NAV_PLACES - 1; i++) memcpy(g_cfg.nav_fav[i], g_cfg.nav_fav[i + 1], sizeof g_cfg.nav_fav[0]);   /* the rest move up */
+    g_cfg.nav_fav[NAV_PLACES - 1][0] = 0;
+    places_g++; cfg_save();
 }
 int view_gps_go(const char *txt)
 {

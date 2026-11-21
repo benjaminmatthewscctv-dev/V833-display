@@ -10,8 +10,8 @@
 #define TH_W 332
 #define TH_H 187
 
-static lv_obj_t *cv_main, *cv_th[2], *pill_main, *pill_th[2], *lbl_title, *grid[4], *btn_grid, *btn_take, *btn_full, *exit_full;
-static lv_obj_t *kv_res, *kv_luma, *kv_motion, *kv_sig, *kv_fps, *th_box[2];
+static lv_obj_t *cv_main, *cv_th[2], *pill_main, *pill_th[2], *lbl_title, *grid[4], *btn_grid, *btn_take, *btn_full, *btn_front, *exit_full;
+static lv_obj_t *kv_res, *kv_sig, *th_box[2];
 static uint32_t *buf_main, *buf_th[2];
 static uint32_t seq_main, seq_th[2];
 static int sel = 0;              /* 0 front, 1 rear */
@@ -33,6 +33,13 @@ static void select_cam(int i)
 static void th_cb(lv_event_t *e) { select_cam((int)(intptr_t)lv_event_get_user_data(e)); }
 static void grid_cb(lv_event_t *e) { (void)e; int on = lv_obj_has_state(btn_grid, LV_STATE_CHECKED); for (int i = 0; i < 4; i++) { if (on) lv_obj_clear_flag(grid[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(grid[i], LV_OBJ_FLAG_HIDDEN); } ui_mark_dirty(); }
 static void take_cb(lv_event_t *e) { (void)e; g_cfg.rear_takeover = lv_obj_has_state(btn_take, LV_STATE_CHECKED); cfg_save(); ui_set_cam_pause_for_view(); }
+/* FRONT CAM: lit = the front camera may run. Off, it stays closed everywhere (cfg front_cam), this view included. */
+static void front_cb(lv_event_t *e)
+{
+    (void)e; g_cfg.front_cam = lv_obj_has_state(btn_front, LV_STATE_CHECKED); cfg_save();
+    ui_set_cam_pause_for_view();
+    if (!g_cfg.front_cam && sel == 0) select_cam(1);
+}
 static void place_grid(void)
 {
     static lv_point_precise_t pts[4][2];
@@ -113,25 +120,27 @@ void view_cams_build(lv_obj_t *c)
     th_box[0] = thumb(c, 0, 0);
     th_box[1] = thumb(c, 1, TH_H + 42);
 
+    /* readouts on two lines, then six buttons a finger can find (the panel used to cut SNAPSHOT off at the bottom) */
     lv_obj_t *info = ui_panel(c, TH_W + 2, CONTENT_H - 2 * (TH_H + 42));
     lv_obj_set_pos(info, MAIN_W + 14, 2 * (TH_H + 42));
-    lv_obj_set_style_pad_all(info, 10, 0);
-    lv_obj_set_flex_flow(info, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(info, 2, 0);
-    ui_kv(info, "RESOLUTION", &kv_res);
-    ui_kv(info, "LUMA", &kv_luma);
-    ui_kv(info, "MOTION", &kv_motion);
-    ui_kv(info, "SIGNAL", &kv_sig);
-    ui_kv(info, "UI FPS", &kv_fps);
-    lv_obj_t *row = ui_flex_row(info, lv_pct(100), 40, 6);
-    btn_grid = ui_toggle(row, "GRID", 70, 32, C_ACCENT);
+    lv_obj_set_style_pad_all(info, 9, 0);
+    kv_res = ui_label(info, "", F_XS, C_FG2); lv_obj_set_pos(kv_res, 0, 0);
+    kv_sig = ui_label(info, "", F_XS, C_FG2); lv_obj_set_pos(kv_sig, 0, 17);
+    lv_obj_set_width(kv_res, TH_W - 18); lv_label_set_long_mode(kv_res, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(kv_sig, TH_W - 18); lv_label_set_long_mode(kv_sig, LV_LABEL_LONG_DOT);
+    const int bw = (TH_W - 16 - 2 * 6) / 3, bh = 62;
+    lv_obj_t *bt[6];
+    bt[0] = btn_grid = ui_toggle(info, "GRID", bw, bh, C_ACCENT);
+    bt[1] = btn_take = ui_toggle(info, "REAR AUTO", bw, bh, C_ACCENT);
+    bt[2] = btn_full = ui_button(info, "FULL", bw, bh, C_ACCENT);
+    bt[3] = ui_button(info, "SNAPSHOT", bw, bh, C_INFO);
+    bt[4] = btn_front = ui_toggle(info, "FRONT CAM", bw, bh, C_OK);
+    for (int i = 0; i < 5; i++) { lv_obj_set_pos(bt[i], (i % 3) * (bw + 6), 40 + (i / 3) * (bh + 6)); lv_obj_set_style_text_letter_space(lv_obj_get_child(bt[i], 0), 0, 0); }
     lv_obj_add_event_cb(btn_grid, grid_cb, LV_EVENT_CLICKED, NULL);
-    btn_take = ui_toggle(row, "REAR AUTO", 100, 32, C_ACCENT);
     lv_obj_add_event_cb(btn_take, take_cb, LV_EVENT_CLICKED, NULL);
-    btn_full = ui_button(row, "FULL", 70, 32, C_ACCENT);
     lv_obj_add_event_cb(btn_full, full_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *row2 = ui_flex_row(info, lv_pct(100), 40, 6);
-    lv_obj_add_event_cb(ui_button(row2, "SNAPSHOT TO SD", 160, 32, C_INFO), snap_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(bt[3], snap_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(btn_front, front_cb, LV_EVENT_CLICKED, NULL);
     select_cam(0);
 }
 
@@ -139,6 +148,8 @@ void view_cams_shown(int visible)
 {
     if (visible) {
         if (g_cfg.rear_takeover) lv_obj_add_state(btn_take, LV_STATE_CHECKED); else lv_obj_clear_state(btn_take, LV_STATE_CHECKED);
+        if (g_cfg.front_cam) lv_obj_add_state(btn_front, LV_STATE_CHECKED); else lv_obj_clear_state(btn_front, LV_STATE_CHECKED);
+        if (!g_cfg.front_cam && sel == 0 && !auto_focus) select_cam(1);
         if (!auto_focus) layout(0);
     } else if (ui_is_fullscreen()) { ui_fullscreen(0); layout(0); }
 }
@@ -146,8 +157,8 @@ void view_cams_shown(int visible)
 static void update_one(cam_t *cam, lv_obj_t *cv, uint32_t *buf, uint32_t *seq, int w, int h, lv_obj_t *pill, int slot)
 {
     static int8_t was[3] = { -1, -1, -1 };
-    int sig = cam_has_signal(cam);
-    if (sig) {
+    int sig = cam_mode(cam) != CAM_LIVE ? 2 : cam_has_signal(cam);      /* 2 = switched off (FRONT CAM) */
+    if (sig == 1) {
         uint32_t s; uint32_t *f = cam_frame(cam, &s);
         if (f && s != *seq) {
             *seq = s; int sw, sh; cam_size(cam, &sw, &sh);
@@ -158,8 +169,8 @@ static void update_one(cam_t *cam, lv_obj_t *cv, uint32_t *buf, uint32_t *seq, i
     }
     if (was[slot] != sig) {
         was[slot] = sig;
-        if (!sig) { for (int i = 0; i < w * h; i++) buf[i] = 0xff05070au; lv_obj_invalidate(cv); }
-        ui_set_pill(pill, sig ? "LIVE" : "NO SIGNAL", sig ? C_OK : C_MUTED);
+        if (sig != 1) { for (int i = 0; i < w * h; i++) buf[i] = 0xff05070au; lv_obj_invalidate(cv); *seq = 0; }
+        ui_set_pill(pill, sig == 1 ? "LIVE" : sig == 2 ? "OFF" : "NO SIGNAL", sig == 1 ? C_OK : C_MUTED);
         ui_mark_dirty();
     }
 }
@@ -197,10 +208,7 @@ void view_cams_tick(void)
     if (now - fps_t0 >= 1000) {
         fps_val = fps_cnt; fps_cnt = 0; fps_t0 = now;
         cam_t *cm = cam_of(sel); int sw, sh; cam_size(cm, &sw, &sh);
-        ui_textf(kv_res, "%s -> %dx%d", sel ? "AV" : "1920x1080", sw, sh);
-        ui_textf(kv_luma, "%d / 255", cam_luma(cm));
-        ui_textf(kv_motion, "%d", cam_motion(cm));
-        ui_text(kv_sig, cam_has_signal(cm) ? "locked" : !cam_live(cm) ? "no frames" : !cam_signal(cm) ? "no input (decoder: NO SIGNAL)" : "locked, black picture");
-        ui_textf(kv_fps, "%d", fps_val);
+        ui_textf(kv_res, "%s -> %dx%d  ·  %d fps  ·  luma %d  ·  motion %d", sel ? "AV" : "1920x1080", sw, sh, fps_val, cam_luma(cm), cam_motion(cm));
+        ui_text(kv_sig, cam_mode(cm) != CAM_LIVE ? "switched off" : cam_has_signal(cm) ? "signal locked" : !cam_live(cm) ? "no frames" : !cam_signal(cm) ? "no input (decoder: NO SIGNAL)" : "locked, black picture");
     }
 }

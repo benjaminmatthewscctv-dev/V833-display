@@ -385,6 +385,11 @@ Looked at and left alone: rotating only the dirty rows (the map and the mirror r
 G2D job sleeps rather than burns CPU), LVGL's NEON blend code (`LV_USE_DRAW_SW_ASM`: needs eyes on the panel), and G2D
 for the camera pictures (they are only on screen in CAMS now).
 
+Caution with the emulator's CPU figure while frames are decoding: it depends on where the linker happens to put the
+decode loop. The 1.4.0 build first measured 29 % for the map stream against 18 % for 1.3.0, with the decode code
+byte-identical; relinked with 620 bytes of padding in front it measured 18 % again (a hot loop straddling a 4 KB page
+costs qemu a block lookup per pass, which the real CPU does not pay). Compare wake-ups and frames shown, not that number.
+
 To rerun the emulator scenario (WSL distro with `qemu-arm-static`, as an unprivileged user; it only writes under /tmp):
 `python tools/emu/make_frames.py <frames dir>` (needs Pillow), then in WSL
 `python3 tools/emu/run_scenario.py firmware/bimo new <frames dir> <out dir>`.
@@ -406,9 +411,7 @@ screens); how it feels under a real finger is still to be judged on the panel.
 - **HOME** (`view_deck.c`, still view index `V_DECK`, log name DECK):
   - NAVIGATE tile, 680x316: speed (red over the limit) and limit, the distance to the next turn in the largest type, the
     turn, destination / remaining / ETA. A touch opens the map.
-  - GO TO: the last three destinations sent from the display (cfg `nav_recent0..3`, newest first, saved by
-    `view_gps_go()`), one touch each: `cmd nav_go` to the deck, then the map. The fourth button is NEW DESTINATION (the
-    map with the keyboard up, `view_gps_search()`) or, while a route runs, STOP ROUTE.
+  - Six place buttons (favorites, recent lookups, PLACES): see 8o, which replaced the four GO TO buttons of this version.
   - A 174x318 tile per other view with its state in a few lines (mirror source and fps, cameras standby, radar armed /
     ALERT, the nodes' first telemetry, SoC temperature and address).
   - STATUS tile: the former dashboard (links, nodes, events, camera boxes, meters), unchanged, as a second page.
@@ -429,6 +432,29 @@ developer "head unit server" over Wi-Fi), H.264 at 30 fps (the decoder helper ca
 The firmware has no TLS or protobuf code, and none of it can be exercised without the phone and the display on the bench.
 The route already built does the same job without Google's handshake: DeckD's "BIMO display" tool mirrors the phone as
 H.264 with touch back, media audio and GPS, and the display takes it full screen like a head unit (8c, commit b3bb9ff).
+
+## 8o. 1.4.0: favorites, recent lookups, a front camera switch (2026-11-21, built, NOT yet run on the display)
+
+- **Places** (`view_gps.c` holds the lists, `view_deck.c` shows them). Two lists of up to six texts each in `/etc/bimo.conf`
+  (so they are in the SD config backup too): `nav_recent0..5`, the last destinations sent from the display, newest first
+  (`view_gps_go()` adds them, from any GO box or button), and `nav_fav0..5`, saved favorites. A place is the text as it was
+  typed, handed back to the deck's `nav_go` unchanged. Routes started on the deck or the phone are not recorded.
+  - HOME now has six place buttons under NAVIGATE: FAVORITE x3 (the first three saved), RECENT x2 (the newest lookups
+    that are not already among those favorites), and PLACES. One touch routes and opens the map. An empty FAVORITE opens
+    PLACES, an empty RECENT opens the keyboard.
+  - PLACES page (third page of HOME): every favorite and lookup as an 88 px row (touch = go), NEW DESTINATION, and EDIT.
+    With EDIT on, rows do not start a route; favorites show REMOVE and lookups show SAVE (to favorites; six at most).
+    Selecting HOME on the rail leaves the page and switches EDIT off.
+  - STOP ROUTE moved into the NAVIGATE tile (shown while a route runs, acts on release).
+- **Front camera switch**. Since 1.2.0 the front camera is already closed whenever CAMS is not the selected view, HOME
+  included (8m). New: cfg `front_cam` (default 1). The FRONT CAM button in CAMS, the switch in SYSTEM > DISPLAY &
+  BEHAVIOUR, or `--set front_cam=0` turn it off altogether: it then stays closed in CAMS too (its thumbnail reads OFF,
+  the big picture moves to the rear camera, HOME's CAMS tile says "front: off", a front snapshot is refused with a toast).
+  The rear camera and its auto-takeover are not affected.
+- **CAMS panel**: its buttons were 32 px tall and SNAPSHOT TO SD was cut off below the panel's edge. Now two readout lines
+  and five 101x62 buttons (GRID, REAR AUTO, FULL, SNAPSHOT, FRONT CAM).
+- `tools/emu/drive_ui.py` walks all of it (favorite, recent, PLACES rows, EDIT / SAVE / REMOVE, FRONT CAM) and checks the
+  commands that reach the deck node and what lands in the config file.
 
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the

@@ -50,7 +50,11 @@ void view_cams_build(lv_obj_t *c);     void view_cams_tick(void);   void view_ca
 void view_radar_build(lv_obj_t *c);    void view_radar_tick(void);  void view_radar_slow(void);
 void view_gps_canvas(int *w, int *h);
 void view_gps_build(lv_obj_t *c);      void view_gps_tick(void);    void view_gps_frame(void);    void view_gps_slow(void);   void view_gps_shown(int v);
-int  view_gps_go(const char *place);   /* send a destination to the deck's navigation and remember it; 0 = sent */
+int  view_gps_go(const char *place);   /* send a destination to the deck's navigation and remember it as a lookup; 0 = sent */
+uint32_t places_gen(void);             /* view_gps.c: bumps when the lookups or the favourites change */
+int  places_is_fav(const char *place);
+int  places_fav_add(const char *place);/* 0 saved, 1 it already was one, -1 all NAV_PLACES slots are taken */
+void places_fav_remove(int i);
 void view_gps_stop(void);              /* stop the route */
 void view_gps_search(void);            /* GPS view shown: open the destination box with the keyboard */
 int  gps_speed_mph(void);              /* view_gps.c: live speed from the chosen source, -1 when no fix */

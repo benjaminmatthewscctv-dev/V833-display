@@ -474,6 +474,7 @@ static int snap_pending = -1; static uint32_t snap_t0 = 0;
 void ui_snapshot(int rear)
 {
     cam_t *c = rear ? g_rear : g_front;
+    if (!rear && !g_cfg.front_cam) { ui_toast("SNAPSHOT", "the front camera is switched off (CAMS > FRONT CAM)", C_WARN); return; }
     if (cam_mode(c) != CAM_LIVE && snap_pending < 0) { snap_pending = rear; snap_t0 = tick_ms(); ui_cam_hold(6000); return; }
     uint32_t seq; uint32_t *f = cam_frame(c, &seq);
     int w, h; cam_size(c, &w, &h);
@@ -672,6 +673,7 @@ void ui_show_view(int v)
  * running (ui_cam_hold: a snapshot from another view; a recorder would hold them the same way). The one exception is
  * the rear camera while "rear auto-takeover" is on: it must notice an AV signal appearing, so it stays in the cheap
  * signal-watch mode (streaming, a luma probe 4 times a second, no conversion). Turn the takeover off and it is off too.
+ * cfg front_cam=0 (the FRONT CAM button in CAMS, or SYSTEM) switches the front camera off altogether: it stays closed in CAMS too.
  * cfg cam_standby=0 (bimo-update.py --set cam_standby=0) keeps an unused camera in that watch mode instead of closing it:
  * the behaviour before 1.2.0 minus the conversion, should the capture driver not like being closed and reopened. */
 static uint32_t cam_hold_until = 0;
@@ -685,7 +687,7 @@ void ui_set_cam_pause_for_view(void)
     if (cam_hold_until && (int32_t)(cam_hold_until - tick_ms()) <= 0) cam_hold_until = 0;
     int live = (cur_view == V_CAMS) || cam_hold_until;
     int unused = g_cfg.cam_standby ? CAM_OFF : CAM_WATCH;
-    cam_set_mode(g_front, live ? CAM_LIVE : unused);
+    cam_set_mode(g_front, !g_cfg.front_cam ? CAM_OFF : live ? CAM_LIVE : unused);
     cam_set_mode(g_rear, live ? CAM_LIVE : g_cfg.rear_takeover ? CAM_WATCH : unused);
     mirror_set_enabled(cur_view == V_MIRROR || cur_view == V_GPS);   /* the GPS view decodes the deck's map stream */
 }

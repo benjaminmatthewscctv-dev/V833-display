@@ -1,7 +1,9 @@
-/* view_deck.c - HOME (view index V_DECK). Two pages:
- *  - the drive page, shown whenever HOME is selected: one big NAVIGATE tile (next turn, speed), four GO TO buttons (the
- *    last destinations, one tap each) and a large tile for every other view with its state in a line or two. Everything
- *    on it is sized to be hit without aiming and acts on touch-down;
+/* view_deck.c - HOME (view index V_DECK). Three pages:
+ *  - the drive page, shown whenever HOME is selected: one big NAVIGATE tile (next turn, speed), six place buttons (three
+ *    favourites, two recent lookups, PLACES) and a large tile for every other view with its state in a line or two.
+ *    Everything on it is sized to be hit without aiming and acts on touch-down;
+ *  - the PLACES page: every favourite and recent lookup as a full-width row, NEW DESTINATION, and EDIT to save a lookup
+ *    as a favourite or remove one;
  *  - the status page (the STATUS tile): the former dashboard - links, nodes, events, camera boxes, BIMO quick telemetry,
  *    system meters, radar status. */
 #include "ui_internal.h"
@@ -67,9 +69,12 @@ static lv_obj_t *section(lv_obj_t *p, const char *t)
 #define DR_X   692                      /* right block: the other views, 4 x 2 (692 + 4 x 174 + 3 x 12 = CONTENT_W) */
 #define TILE_W 174
 #define TILE_H 318
-static lv_obj_t *pg_drive, *pg_status;
-static lv_obj_t *nv_head, *nv_line1, *nv_line2, *nv_speed, *nv_limit;
-static lv_obj_t *dest_btn[4], *dest_cap[4], *dest_lbl[4];
+#define DEST_W 218                      /* six place buttons under NAVIGATE, 3 x 2 */
+#define DEST_H 152
+static lv_obj_t *pg_drive, *pg_places, *pg_status;
+static lv_obj_t *nv_head, *nv_line1, *nv_line2, *nv_speed, *nv_limit, *nv_stop;
+static lv_obj_t *dest_btn[6], *dest_cap[6], *dest_lbl[6];
+static int dest_rec[2] = { -1, -1 };    /* which lookups the two RECENT buttons show (the favourites above them are skipped) */
 enum { T_MIRROR, T_CAMS, T_RADAR, T_BIMO, T_DECKPC, T_STUDIO, T_SYSTEM, T_STATUS, T_N };
 static const struct { int view; const char *icon, *name; } TILES[T_N] = {
     { V_MIRROR,    LV_SYMBOL_IMAGE,    "MIRROR"  }, { V_CAMS,   LV_SYMBOL_VIDEO, "CAMS" },
@@ -78,6 +83,8 @@ static const struct { int view; const char *icon, *name; } TILES[T_N] = {
     { V_SYSTEM,    LV_SYMBOL_SETTINGS, "SYSTEM"  }, { -1,       LV_SYMBOL_LIST,  "STATUS" },
 };
 static lv_obj_t *tl_icon[T_N], *tl_sub[T_N];
+static void places_refresh(void);
+static void drive_refresh(void);
 
 static lv_obj_t *page(lv_obj_t *parent)
 {
@@ -88,10 +95,11 @@ static lv_obj_t *page(lv_obj_t *parent)
     lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
     return p;
 }
-static void show_status(int on)
+static void show_page(lv_obj_t *pg)
 {
-    if (on) { lv_obj_clear_flag(pg_status, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(pg_drive, LV_OBJ_FLAG_HIDDEN); }
-    else    { lv_obj_add_flag(pg_status, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(pg_drive, LV_OBJ_FLAG_HIDDEN); }
+    lv_obj_t *all[3] = { pg_drive, pg_places, pg_status };
+    for (int i = 0; i < 3; i++) if (all[i]) { if (all[i] == pg) lv_obj_clear_flag(all[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(all[i], LV_OBJ_FLAG_HIDDEN); }
+    if (pg == pg_places) places_refresh();
 }
 /* a drive target: a button that reacts to touch-down. Pressed, it keeps its own colours (lighter panel, accent border)
  * so the coloured icon and the status lines stay readable under the finger. */
@@ -107,23 +115,22 @@ static lv_obj_t *target(lv_obj_t *p, int x, int y, int w, int h, const char *nam
     lv_obj_add_event_cb(b, cb, LV_EVENT_PRESSED, ud);
     return b;
 }
+static void go_place(const char *place) { if (view_gps_go(place) == 0) ui_show_view(V_GPS); }
 static void nav_tile_cb(lv_event_t *e) { (void)e; ui_show_view(V_GPS); ui_tap_done(); }
+static void nav_stop_cb(lv_event_t *e) { (void)e; view_gps_stop(); }
 static void tile_cb(lv_event_t *e)
 {
     int v = (int)(intptr_t)lv_event_get_user_data(e);
-    if (v < 0) show_status(1); else ui_show_view(v);
+    if (v < 0) show_page(pg_status); else ui_show_view(v);
     ui_tap_done();
 }
+/* the six place buttons: three favourites, two recent lookups, PLACES. An empty one leads to where it can be filled. */
 static void dest_cb(lv_event_t *e)
 {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
-    nav_t nv; hub_nav(&nv);
-    if (i == 3) {                                   /* the fourth button: stop the running route, or type a new place */
-        if (nv.active) view_gps_stop();
-        else { ui_show_view(V_GPS); view_gps_search(); }
-    } else if (g_cfg.nav_recent[i][0]) {
-        if (view_gps_go(g_cfg.nav_recent[i]) == 0) ui_show_view(V_GPS);
-    } else { ui_show_view(V_GPS); view_gps_search(); }
+    if (i < 3) { if (g_cfg.nav_fav[i][0]) go_place(g_cfg.nav_fav[i]); else show_page(pg_places); }
+    else if (i < 5) { int r = dest_rec[i - 3]; if (r >= 0) go_place(g_cfg.nav_recent[r]); else { ui_show_view(V_GPS); view_gps_search(); } }
+    else show_page(pg_places);
     ui_tap_done();
 }
 static void drive_build(lv_obj_t *c)
@@ -145,16 +152,25 @@ static void drive_build(lv_obj_t *c)
     nv_line2 = ui_label(nt, "", F_LG, C_FG2);
     lv_obj_set_width(nv_line2, DL_W - 56); lv_label_set_long_mode(nv_line2, LV_LABEL_LONG_DOT);
     lv_obj_align(nv_line2, LV_ALIGN_TOP_LEFT, 28, 264);
+    /* STOP ROUTE sits in the tile while a route runs. It acts on release like the other action buttons: only the
+     * view-opening targets fire on touch-down. */
+    nv_stop = ui_button(nt, LV_SYMBOL_STOP "  STOP ROUTE", 230, 72, C_ALERT);
+    lv_obj_set_style_border_color(nv_stop, C_ALERT, 0); lv_obj_set_style_border_width(nv_stop, 2, 0); lv_obj_set_style_radius(nv_stop, 8, 0);
+    lv_obj_set_style_text_font(lv_obj_get_child(nv_stop, 0), F_LG, 0);
+    lv_obj_align(nv_stop, LV_ALIGN_BOTTOM_RIGHT, -16, -16);
+    lv_obj_add_event_cb(nv_stop, nav_stop_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(nv_stop, LV_OBJ_FLAG_HIDDEN);
 
-    /* ---- GO TO: the last three destinations, and NEW DESTINATION / STOP ROUTE ---- */
-    for (int i = 0; i < 4; i++) {
-        int w = (DL_W - 12) / 2, h = 152;
-        dest_btn[i] = target(c, (i % 2) * (w + 12), 332 + (i / 2) * (h + 12), w, h, "", i == 3 ? C_INFO : C_OK, dest_cb, (void *)(intptr_t)i);
+    /* ---- places: FAVORITE x3, RECENT x2, PLACES ---- */
+    for (int i = 0; i < 6; i++) {
+        lv_color_t col = i < 3 ? C_ACCENT : i < 5 ? C_OK : C_INFO;
+        dest_btn[i] = target(c, (i % 3) * (DEST_W + 13), 332 + (i / 3) * (DEST_H + 12), DEST_W, DEST_H, "", col, dest_cb, (void *)(intptr_t)i);
         dest_lbl[i] = lv_obj_get_child(dest_btn[i], 0);
-        lv_obj_set_style_text_font(dest_lbl[i], F_XL, 0); lv_obj_set_style_text_letter_space(dest_lbl[i], 0, 0);
-        lv_obj_set_width(dest_lbl[i], w - 36); lv_obj_set_height(dest_lbl[i], 100); lv_label_set_long_mode(dest_lbl[i], LV_LABEL_LONG_WRAP);
-        lv_obj_align(dest_lbl[i], LV_ALIGN_TOP_LEFT, 18, 40);
-        dest_cap[i] = ui_caption(dest_btn[i], i == 3 ? "" : "GO TO"); lv_obj_align(dest_cap[i], LV_ALIGN_TOP_LEFT, 18, 14);
+        lv_obj_set_style_text_font(dest_lbl[i], F_LG, 0); lv_obj_set_style_text_letter_space(dest_lbl[i], 0, 0);
+        lv_obj_set_width(dest_lbl[i], DEST_W - 28); lv_obj_set_height(dest_lbl[i], 100); lv_label_set_long_mode(dest_lbl[i], LV_LABEL_LONG_WRAP);
+        lv_obj_align(dest_lbl[i], LV_ALIGN_TOP_LEFT, 14, 42);
+        dest_cap[i] = ui_caption(dest_btn[i], i < 3 ? "FAVORITE" : i < 5 ? "RECENT" : "ALL PLACES");
+        ui_text_color(dest_cap[i], col); lv_obj_align(dest_cap[i], LV_ALIGN_TOP_LEFT, 14, 14);
     }
 
     /* ---- every other view: a tile with its state ---- */
@@ -185,7 +201,7 @@ static void drive_refresh(void)
     if (nv.active) {
         ui_text(nv_head, nv.dist[0] ? nv.dist : "On route"); ui_text_color(nv_head, C_ACCENT);
         ui_text(nv_line1, nv.step[0] && strcmp(nv.step, "--") ? nv.step : "waiting for a fix");
-        ui_textf(nv_line2, "to %s  ·  %s left  ·  ETA %s", nv.dest, nv.remaining, nv.eta);
+        ui_textf(nv_line2, "ETA %s  ·  %s  ·  to %s", nv.eta, nv.remaining, nv.dest);    /* the name is what gets cut short beside STOP ROUTE */
     } else {
         ui_text(nv_head, "Open the map"); ui_text_color(nv_head, C_FG);
         ui_text(nv_line1, "");
@@ -193,19 +209,33 @@ static void drive_refresh(void)
         else if (st == 0) ui_textf(nv_line2, "%s: waiting for a fix  ·  %d satellites", g.src, g.sats);
         else ui_textf(nv_line2, "%s fix  ·  %d satellites%s%s", g.src, g.sats, nv.where[0] ? "  ·  " : "", nv.where);
     }
+    int stop_shown = !lv_obj_has_flag(nv_stop, LV_OBJ_FLAG_HIDDEN);
+    if (nv.active != stop_shown) {
+        if (nv.active) lv_obj_clear_flag(nv_stop, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(nv_stop, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_width(nv_line2, nv.active ? DL_W - 56 - 246 : DL_W - 56);     /* the line stops short of the button */
+    }
+    /* places */
     for (int i = 0; i < 3; i++) {
-        int have = g_cfg.nav_recent[i][0] != 0;
-        ui_text(dest_cap[i], have ? "GO TO" : "NO PLACE SAVED YET");
-        ui_text(dest_lbl[i], have ? g_cfg.nav_recent[i] : "New destination");
+        int have = g_cfg.nav_fav[i][0] != 0;
+        ui_text(dest_lbl[i], have ? g_cfg.nav_fav[i] : "save one in PLACES");
         ui_text_color(dest_lbl[i], have ? C_FG : C_MUTED);
     }
-    ui_text(dest_cap[3], nv.active ? "ROUTE RUNNING" : "KEYBOARD");
-    ui_text(dest_lbl[3], nv.active ? LV_SYMBOL_STOP "  STOP ROUTE" : LV_SYMBOL_KEYBOARD "  NEW DESTINATION");
-    ui_text_color(dest_lbl[3], nv.active ? C_ALERT : C_INFO);
+    int n = 0; dest_rec[0] = dest_rec[1] = -1;
+    for (int k = 0; k < NAV_PLACES && n < 2; k++) {
+        const char *t = g_cfg.nav_recent[k]; if (!t[0]) continue;
+        int shown = 0; for (int f = 0; f < 3; f++) if (g_cfg.nav_fav[f][0] && !strcasecmp(g_cfg.nav_fav[f], t)) shown = 1;
+        if (!shown) dest_rec[n++] = k;
+    }
+    for (int j = 0; j < 2; j++) {
+        ui_text(dest_lbl[3 + j], dest_rec[j] >= 0 ? g_cfg.nav_recent[dest_rec[j]] : LV_SYMBOL_KEYBOARD "  new destination");
+        ui_text_color(dest_lbl[3 + j], dest_rec[j] >= 0 ? C_FG : C_MUTED);
+    }
+    ui_text(dest_lbl[5], LV_SYMBOL_LIST "  PLACES\nfavorites, lookups, new");
+    ui_text_color(dest_lbl[5], C_INFO);
 
     /* tiles */
-    mirror_src_t ms[6]; int n = mirror_sources(ms, 6), act = mirror_active(), shown = 0, screens = 0;
-    for (int i = 0; i < n; i++) {
+    mirror_src_t ms[6]; int ns = mirror_sources(ms, 6), act = mirror_active(), shown = 0, screens = 0;
+    for (int i = 0; i < ns; i++) {
         if (!strcmp(ms[i].role, "map")) continue;
         screens++;
         if (ms[i].id == act) { snprintf(b, sizeof b, "%s\n%dx%d\n%d.%d fps", ms[i].name, ms[i].src_w, ms[i].src_h, ms[i].fps_x10 / 10, ms[i].fps_x10 % 10); shown = 1; }
@@ -215,7 +245,9 @@ static void drive_refresh(void)
     else tile_set(T_MIRROR, "no phone or screen", C_FG2);
 
     int rear = cam_mode(g_rear) != CAM_OFF && cam_has_signal(g_rear);
-    tile_set(T_CAMS, rear ? "rear camera has a picture" : g_cfg.rear_takeover ? "standby\nrear opens by itself" : "standby", rear ? C_OK : C_FG2);
+    snprintf(b, sizeof b, "%s%s", rear ? "rear camera has a picture" : g_cfg.rear_takeover ? "standby\nrear opens by itself" : "standby",
+             g_cfg.front_cam ? "" : "\nfront: off");
+    tile_set(T_CAMS, b, rear ? C_OK : C_FG2);
 
     hub_client_t hc;
     int has_radar = hub_client_by_role("radar", &hc) == 0 || (r.band[0] && strcmp(r.band, "-"));
@@ -241,6 +273,80 @@ static void drive_refresh(void)
     hub_client_t all[HUB_MAX_CLIENTS]; int nh = hub_clients(all, HUB_MAX_CLIENTS);
     snprintf(b, sizeof b, "%d node%s\nlinks\nevents\nmeters", nh, nh == 1 ? "" : "s");
     tile_set(T_STATUS, b, nh ? C_OK : C_FG2);
+}
+
+/* ======================= the PLACES page: favourites and recent lookups ======================= */
+#define PL_COL_W 706
+#define PL_ROW_H 88
+#define PL_Y0    76
+#define PL_ACT_W 150
+static lv_obj_t *pl_row[2][NAV_PLACES], *pl_act[2][NAV_PLACES], *pl_none[2], *pl_edit;
+static int pl_editing = 0;              /* EDIT on: rows do not start a route, each shows REMOVE (favourite) or SAVE (lookup) */
+static const char *pl_text(int col, int i) { return col ? g_cfg.nav_recent[i] : g_cfg.nav_fav[i]; }
+static void pl_go_cb(lv_event_t *e)
+{
+    int k = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!pl_editing) go_place(pl_text(k / 10, k % 10));
+    ui_tap_done();
+}
+static void pl_act_cb(lv_event_t *e)
+{
+    int k = (int)(intptr_t)lv_event_get_user_data(e), col = k / 10, i = k % 10;
+    if (col) {
+        int r = places_fav_add(g_cfg.nav_recent[i]);
+        if (r == 0) ui_toast("PLACES", "saved as a favorite", C_OK);
+        else if (r < 0) ui_toast("PLACES", "all six favorites are taken: remove one first", C_WARN);
+    } else places_fav_remove(i);
+    places_refresh(); drive_refresh();
+}
+static void pl_edit_cb(lv_event_t *e) { (void)e; pl_editing = lv_obj_has_state(pl_edit, LV_STATE_CHECKED); places_refresh(); }
+static void pl_new_cb(lv_event_t *e) { (void)e; ui_show_view(V_GPS); view_gps_search(); }
+static void places_build(lv_obj_t *c)
+{
+    static const char *head[2] = { "FAVORITES", "RECENT LOOKUPS" };
+    static const char *none[2] = { "nothing saved yet\nEDIT, then SAVE a recent lookup", "no lookups yet\nNEW DESTINATION starts one" };
+    for (int col = 0; col < 2; col++) {
+        int x = col * (PL_COL_W + 12);
+        lv_color_t ac = col ? C_OK : C_ACCENT;
+        lv_obj_t *h = ui_label(c, head[col], F_LG, ac); lv_obj_set_style_text_letter_space(h, 3, 0); lv_obj_set_pos(h, x + 6, 24);
+        pl_none[col] = ui_label(c, none[col], F_LG, C_MUTED); lv_obj_set_pos(pl_none[col], x + 24, PL_Y0 + 24);
+        for (int i = 0; i < NAV_PLACES; i++) {
+            int y = PL_Y0 + i * (PL_ROW_H + 8);
+            lv_obj_t *b = target(c, x, y, PL_COL_W, PL_ROW_H, "", ac, pl_go_cb, (void *)(intptr_t)(col * 10 + i));
+            lv_obj_t *l = lv_obj_get_child(b, 0);
+            lv_obj_set_style_text_font(l, F_XL, 0); lv_obj_set_style_text_letter_space(l, 0, 0);
+            lv_label_set_long_mode(l, LV_LABEL_LONG_DOT); lv_obj_set_size(l, PL_COL_W - 100, 34); lv_obj_align(l, LV_ALIGN_LEFT_MID, 76, 0);
+            lv_obj_t *ic = ui_label(b, col ? LV_SYMBOL_REFRESH : LV_SYMBOL_GPS, F_XL, ac); lv_obj_align(ic, LV_ALIGN_LEFT_MID, 24, 0);
+            pl_row[col][i] = b;
+            pl_act[col][i] = ui_button(c, col ? "SAVE" : "REMOVE", PL_ACT_W, PL_ROW_H, col ? C_ACCENT : C_ALERT);
+            lv_obj_set_pos(pl_act[col][i], x + PL_COL_W - PL_ACT_W, y);
+            lv_obj_set_style_border_color(pl_act[col][i], col ? C_ACCENT : C_ALERT, 0); lv_obj_set_style_radius(pl_act[col][i], 10, 0);
+            lv_obj_set_style_text_font(lv_obj_get_child(pl_act[col][i], 0), F_LG, 0);
+            lv_obj_add_event_cb(pl_act[col][i], pl_act_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(col * 10 + i));
+        }
+    }
+    pl_edit = ui_toggle(c, "EDIT", 150, 60, C_ACCENT); lv_obj_set_pos(pl_edit, CONTENT_W - 150, 6);
+    lv_obj_set_style_text_font(lv_obj_get_child(pl_edit, 0), F_LG, 0);
+    lv_obj_add_event_cb(pl_edit, pl_edit_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *nb = ui_button(c, LV_SYMBOL_KEYBOARD "  NEW DESTINATION", 290, 60, C_INFO); lv_obj_set_pos(nb, CONTENT_W - 150 - 12 - 290, 6);
+    lv_obj_set_style_text_font(lv_obj_get_child(nb, 0), F_LG, 0);
+    lv_obj_add_event_cb(nb, pl_new_cb, LV_EVENT_CLICKED, NULL);
+}
+static void places_refresh(void)
+{
+    for (int col = 0; col < 2; col++) {
+        int any = 0;
+        for (int i = 0; i < NAV_PLACES; i++) {
+            const char *t = pl_text(col, i); int have = t[0] != 0; any |= have;
+            int act = pl_editing && have && !(col && places_is_fav(t));          /* a lookup that is already a favourite has nothing to save */
+            if (have) lv_obj_clear_flag(pl_row[col][i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(pl_row[col][i], LV_OBJ_FLAG_HIDDEN);
+            if (act) lv_obj_clear_flag(pl_act[col][i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(pl_act[col][i], LV_OBJ_FLAG_HIDDEN);
+            int w = pl_editing ? PL_COL_W - PL_ACT_W - 10 : PL_COL_W;
+            if (lv_obj_get_width(pl_row[col][i]) != w) { lv_obj_set_width(pl_row[col][i], w); lv_obj_set_width(lv_obj_get_child(pl_row[col][i], 0), w - 100); }
+            ui_text(lv_obj_get_child(pl_row[col][i], 0), t);
+        }
+        if (any) lv_obj_add_flag(pl_none[col], LV_OBJ_FLAG_HIDDEN); else lv_obj_clear_flag(pl_none[col], LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 /* ======================= the status page (the former dashboard) ======================= */
@@ -405,21 +511,27 @@ static void update_deck_radar(int force)
 void view_deck_build(lv_obj_t *c)
 {
     pg_status = page(c); status_build(pg_status); lv_obj_add_flag(pg_status, LV_OBJ_FLAG_HIDDEN);
+    pg_places = page(c); places_build(pg_places); lv_obj_add_flag(pg_places, LV_OBJ_FLAG_HIDDEN);
     pg_drive = page(c); drive_build(pg_drive);
 }
-/* selecting HOME (also while it is already shown) always lands on the drive page */
-void view_deck_shown(int visible) { if (visible && pg_drive) show_status(0); }
+/* selecting HOME (also while it is already shown) always lands on the drive page, with EDIT off */
+void view_deck_shown(int visible)
+{
+    if (!visible || !pg_drive) return;
+    if (pl_editing) { pl_editing = 0; lv_obj_clear_state(pl_edit, LV_STATE_CHECKED); }
+    show_page(pg_drive);
+}
 
 void view_deck_tick(void)
 {
     update_cam(g_front, cv_prev, buf_prev, &seq_prev, PREV_W, PREV_H, pill_prev, 0);
     update_cam(g_rear, cv_thumb, buf_thumb, &seq_thumb, THUMB_W, THUMB_H, pill_thumb, 1);
     update_deck_radar(0);
-    static uint32_t s_nav, s_gps, s_hub, s_mir, s_rad, s_road;
+    static uint32_t s_nav, s_gps, s_hub, s_mir, s_rad, s_road, s_pl;
     radar_t r; hub_radar(&r);
-    uint32_t a = hub_nav_gen(), b = hub_gps_gen(), c = hub_gen(), d = mirror_gen(), e = hub_road_gen();
-    if (a != s_nav || b != s_gps || c != s_hub || d != s_mir || r.gen != s_rad || e != s_road) {
-        s_nav = a; s_gps = b; s_hub = c; s_mir = d; s_rad = r.gen; s_road = e;
+    uint32_t a = hub_nav_gen(), b = hub_gps_gen(), c = hub_gen(), d = mirror_gen(), e = hub_road_gen(), f = places_gen();
+    if (a != s_nav || b != s_gps || c != s_hub || d != s_mir || r.gen != s_rad || e != s_road || f != s_pl) {
+        s_nav = a; s_gps = b; s_hub = c; s_mir = d; s_rad = r.gen; s_road = e; s_pl = f;
         drive_refresh();
     }
 }

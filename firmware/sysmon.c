@@ -253,6 +253,7 @@ static void cfg_defaults(void)
     g_cfg.vdec = 1;
     g_cfg.vdec_copy = 1;
     g_cfg.cam_standby = 1;
+    g_cfg.front_cam = 1;
     g_cfg.volume = 85;
     cam_params_default(&g_cfg.cam[0]); cam_params_default(&g_cfg.cam[1]);   /* factory GT911 thresholds (100/70) feel numb; default to 60/42 */
     strcpy(g_cfg.hostname, BIMO_NAME);
@@ -270,8 +271,12 @@ void cfg_load(void)
 #define S(key, field) if (!strcmp(k, key)) { strncpy(g_cfg.field, v, sizeof(g_cfg.field) - 1); continue; }
 #define I(key, field) if (!strcmp(k, key)) { g_cfg.field = atoi(v); continue; }
         S("wifi_mode", wifi_mode) S("ap_ssid", ap_ssid) S("ap_pass", ap_pass)
-        S("sta_ssid", sta_ssid) S("sta_pass", sta_pass) S("sta_bssid", sta_bssid) S("sta_avoid", sta_avoid) S("hostname", hostname) S("update_key", update_key)
-        S("nav_recent0", nav_recent[0]) S("nav_recent1", nav_recent[1]) S("nav_recent2", nav_recent[2]) S("nav_recent3", nav_recent[3]) I("ui_click", ui_click)
+        S("sta_ssid", sta_ssid) S("sta_pass", sta_pass) S("sta_bssid", sta_bssid) S("sta_avoid", sta_avoid) S("hostname", hostname) S("update_key", update_key) I("ui_click", ui_click) I("front_cam", front_cam)
+        if ((!strncmp(k, "nav_recent", 10) || !strncmp(k, "nav_fav", 7)) ) {
+            int rec = k[4] == 'r'; const char *d = k + (rec ? 10 : 7);
+            if (d[0] >= '0' && d[0] < '0' + NAV_PLACES && !d[1]) { char *dst = rec ? g_cfg.nav_recent[d[0] - '0'] : g_cfg.nav_fav[d[0] - '0']; strncpy(dst, v, 63); dst[63] = 0; }
+            continue;
+        }
         I("usb_tether", usb_tether) I("brightness", brightness) I("rear_takeover", rear_takeover)
         I("mirror_touch", mirror_touch) I("radar_tone", radar_tone) I("mirror_fit", mirror_fit)
         I("touch_hi_sens", touch_hi_sens) I("gps_src", gps_src) I("gps_log", gps_log) I("gps_map", gps_map) I("gps_full", gps_full) I("audio_out", audio_out) I("volume", volume) I("jack_hunt", jack_hunt) I("vdec", vdec) I("vdec_fmt", vdec_fmt) I("vdec_import", vdec_import) I("vdec_settle", vdec_settle) I("vdec_copy", vdec_copy) I("cam_standby", cam_standby)
@@ -316,7 +321,9 @@ void cfg_save(void)
     fprintf(f, "update_key=%s\n", g_cfg.update_key);
     fprintf(f, "audio_out=%d\nvolume=%d\n", g_cfg.audio_out, g_cfg.volume);
     fprintf(f, "touch_hi_sens=%d\ncam_standby=%d\nui_click=%d\n", g_cfg.touch_hi_sens, g_cfg.cam_standby, g_cfg.ui_click);
-    for (int i = 0; i < 4; i++) if (g_cfg.nav_recent[i][0]) fprintf(f, "nav_recent%d=%s\n", i, g_cfg.nav_recent[i]);
+    fprintf(f, "front_cam=%d\n", g_cfg.front_cam);
+    for (int i = 0; i < NAV_PLACES; i++) if (g_cfg.nav_recent[i][0]) fprintf(f, "nav_recent%d=%s\n", i, g_cfg.nav_recent[i]);
+    for (int i = 0; i < NAV_PLACES; i++) if (g_cfg.nav_fav[i][0]) fprintf(f, "nav_fav%d=%s\n", i, g_cfg.nav_fav[i]);
     fprintf(f, "gps_src=%d\ngps_log=%d\ngps_map=%d\ngps_full=%d\n", g_cfg.gps_src, g_cfg.gps_log, g_cfg.gps_map, g_cfg.gps_full);
     fprintf(f, "vdec=%d\nvdec_fmt=%d\nvdec_import=%d\nvdec_settle=%d\nvdec_copy=%d\n",
             g_cfg.vdec, g_cfg.vdec_fmt, g_cfg.vdec_import, g_cfg.vdec_settle, g_cfg.vdec_copy);
