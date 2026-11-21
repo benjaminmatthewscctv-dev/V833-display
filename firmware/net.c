@@ -327,11 +327,25 @@ static void sta_fallback_check(void)
     }
 }
 
+/* The app was restarted (an update, RESTART) and wpa_supplicant from the previous run is still associated to the
+ * configured network with an address: that link is what we would build, and tearing it down means rmmod + insmod of
+ * bcmdhd, ten seconds off the network and the one step on this board known to hang (see sys_safe_reboot). */
+static int sta_link_alive(void)
+{
+    char resp[1024], state[32], ssid[40], ip[20];
+    if (!g_cfg.sta_ssid[0] || !if_exists("wlan0")) return 0;
+    if (ctrl_cmd("/var/run/wpa_supplicant/wlan0", "STATUS", resp, sizeof resp) <= 0) return 0;
+    ctrl_field_str(resp, "wpa_state", state, sizeof state); ctrl_field_str(resp, "ssid", ssid, sizeof ssid);
+    return !strcmp(state, "COMPLETED") && !strcmp(ssid, g_cfg.sta_ssid) && if_ip("wlan0", ip, sizeof ip) == 0 && ip[0];
+}
 static void apply_config(void)
 {
     fallback_active = 0; sta_fail_since = 0;
     /* wifi */
-    if (strcmp(cur_mode, g_cfg.wifi_mode) != 0 || cmd_apply == 2) {
+    if (!cur_mode[0] && cmd_apply != 2 && !strcmp(g_cfg.wifi_mode, "sta") && sta_link_alive()) {
+        strncpy(cur_mode, "sta", sizeof cur_mode - 1);
+        st_set_phase("wifi: kept the link that was up");
+    } else if (strcmp(cur_mode, g_cfg.wifi_mode) != 0 || cmd_apply == 2) {
         wifi_down();
         strncpy(cur_mode, g_cfg.wifi_mode, sizeof cur_mode - 1);
         if (!strcmp(cur_mode, "ap")) wifi_ap_up();

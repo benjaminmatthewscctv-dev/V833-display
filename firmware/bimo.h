@@ -54,7 +54,8 @@
 #define F_LG   (&lv_font_montserrat_20)
 #define F_XL   (&lv_font_montserrat_28)
 #define F_XXL  (&lv_font_montserrat_40)
-#define F_HUGE (&lv_font_montserrat_48)   /* the speed on HOME, the rail and tile icons */
+#define F_HUGE F_XXL                     /* the speed on HOME, the rail and tile icons. Montserrat 48 would look better and costs
+                                          * 100 KB: the binary has to fit the 1 MB flash slot (update.c MAX_BIN), see HANDOFF 8p */
 
 /* ---------- common widget helpers (ui.c) ---------- */
 lv_obj_t *ui_panel(lv_obj_t *parent, int w, int h);           /* bordered card */

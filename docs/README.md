@@ -29,7 +29,7 @@ from the HOME tiles. Rail buttons and HOME tiles act on touch-down. See HANDOFF 
 
 ## Build & deploy
 ```bash
-bash firmware/build.sh            # ARM GNU 13.3 (build/tc), LVGL 9.2 archived in firmware/obj
+bash firmware/build.sh            # ARM GNU 13.3 (build/tc), LVGL 9.2 archived in firmware/obj; fails if the binary is over the 1 MB flash slot
 ```
 ```powershell
 .\deploy\push-bimo.ps1 -Shot      # dev loop: run from /tmp over adb, grab a screenshot (deploy\ui_shot.png)

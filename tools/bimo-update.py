@@ -114,6 +114,7 @@ def main():
     ap.add_argument("--audio", action="store_true", help="audio routing status: 3.5 mm jack, route, codec controls")
     ap.add_argument("--cam", action="store_true", help="camera status (auto-exposure, luma, white balance)")
     ap.add_argument("--log", type=int, nargs="?", const=40, metavar="N", help="print the display's last N log lines")
+    ap.add_argument("--shot", metavar="FILE.png", help="save what the display shows right now as a PNG (800x360; firmware 1.4.0+)")
     a = ap.parse_args()
     key = read_key(a.key); host = find_host(a.host)
     print("display at %s" % host)
@@ -121,6 +122,27 @@ def main():
     if a.gpio: r = talk(host, "BIMOUPD1 key=%s cmd=gpio" % key, timeout=15); sys.exit(0 if r.startswith("DONE") else 1)
     if a.cat: r = talk(host, "BIMOUPD1 key=%s cmd=cat path=%s" % (key, a.cat), timeout=15); sys.exit(0 if r.startswith("DONE") else 1)
     if a.ls: r = talk(host, "BIMOUPD1 key=%s cmd=ls path=%s" % (key, a.ls), timeout=15); sys.exit(0 if r.startswith("DONE") else 1)
+    if a.shot:
+        import struct, zlib
+        r = talk(host, "BIMOUPD1 key=%s cmd=shot" % key, timeout=15)
+        if not r.startswith("DONE"): sys.exit(1)
+        s = socket.create_connection((host, PORT_UPDATE), timeout=10); s.settimeout(60)
+        s.sendall(("BIMOUPD1 key=%s cmd=get path=/tmp/ui.bgra\n" % key).encode())
+        buf = b""
+        while True:
+            ch = s.recv(65536)
+            if not ch: break
+            buf += ch
+        s.close()
+        hdr, _, px = buf.partition(b"\n"); w, h = 800, 360
+        if not hdr.startswith(b"DATA ") or len(px) < w * h * 4: print("  display: " + buf[:120].decode("utf-8", "replace")); sys.exit(1)
+        rows = bytearray()
+        for y in range(h):
+            row = px[y * w * 4:(y + 1) * w * 4]; rgb = bytearray(w * 3); rgb[0::3] = row[2::4]; rgb[1::3] = row[1::4]; rgb[2::3] = row[0::4]
+            rows.append(0); rows += rgb
+        def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+        open(a.shot, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
+        print("  saved %s (%dx%d)" % (a.shot, w, h)); sys.exit(0)
     if a.put:
         src, _, dst = a.put.partition(":"); data = open(src, "rb").read(); md5 = hashlib.md5(data).hexdigest()
         r = talk(host, "BIMOUPD1 key=%s cmd=put path=%s size=%d md5=%s" % (key, dst, len(data), md5), data, timeout=120); sys.exit(0 if r.startswith("DONE") else 1)

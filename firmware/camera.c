@@ -51,6 +51,7 @@ struct cam {
     uint16_t *xmap; uint8_t *gxmap; int map_w, map_vw, map_flip;   /* per output column: source x, motion-grid column */
     int saved_exp, saved_gain;  /* exposure / gain when the camera last went to standby: the next start resumes from there */
     int opened;                 /* the control list is logged on the first open only */
+    int fails;                  /* failed attempts to start the stream since it last ran (logged: the first, then every 20th) */
     pthread_mutex_t wmx; pthread_cond_t wcv;   /* standby wait: cam_set_mode wakes the thread */
 };
 
@@ -351,7 +352,7 @@ static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
         if (sfd >= 0) {
             struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = V4L2_CID_EXPOSURE;
             if (xioctl(sfd, VIDIOC_QUERYCTRL, &q) == 0 && q.maximum > q.minimum) {
-                blog("cam %s: subdev /dev/v4l-subdev0 has exposure [%d..%d]", c->dev, q.minimum, q.maximum);
+                if (first) blog("cam %s: subdev /dev/v4l-subdev0 has exposure [%d..%d]", c->dev, q.minimum, q.maximum);
                 c->sd_fd = sfd;
             } else close(sfd);
         }
@@ -380,6 +381,25 @@ static int probe_luma(const uint8_t *buf, int w, int h)
     for (int y = 8; y < h - 8; y += 16) { const uint8_t *row = buf + (size_t)y * w; for (int x = 8; x < w - 8; x += 16) { sum += row[x]; n++; } }
     return n ? (int)(sum / n) : 0;
 }
+/* Starting and stopping a capture device is done by one camera at a time, with a pause between two such operations.
+ * Found on the display (2026-11-21): with the two capture threads closing /dev/video0 and /dev/video1 13 ms apart the
+ * kernel stopped dead (nothing more in the log, the watchdog reset the board 16 s later), and once the rear device would
+ * not start again after a close. The sunxi-vin pipelines share their core; the stock app never does this in parallel. */
+static pthread_mutex_t cam_dev_mx = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t cam_dev_done = 0;
+static uint32_t now_ms(void);
+static void cam_dev_lock(void)
+{
+    pthread_mutex_lock(&cam_dev_mx);
+    uint32_t since = now_ms() - cam_dev_done;
+    if (cam_dev_done && since < 250) usleep((250 - since) * 1000);
+}
+static void cam_dev_unlock(void) { cam_dev_done = now_ms(); if (!cam_dev_done) cam_dev_done = 1; pthread_mutex_unlock(&cam_dev_mx); }
+static void cam_fail(struct cam *c, const char *step)
+{
+    int e = errno;
+    if ((c->fails++ % 20) == 0) blog("cam %s: %s failed (errno %d: %s), attempt %d", c->dev, step, e, strerror(e), c->fails);
+}
 static void cam_standby_wait(struct cam *c)
 {
     pthread_mutex_lock(&c->wmx);
@@ -394,14 +414,15 @@ static void *cam_thread(void *arg)
         /* standby: the device stays closed (no capture interrupts, no conversion, the driver powers the sensor down)
          * until a view or the takeover watch asks for the camera */
         if (c->mode == CAM_OFF) { cam_standby_wait(c); continue; }
+        cam_dev_lock();
         int fd = open(c->dev, O_RDWR | O_CLOEXEC);
-        if (fd<0){ usleep(300000); continue; }
+        if (fd<0){ cam_fail(c, "open"); cam_dev_unlock(); usleep(300000); continue; }
         int w,h,padH;
-        if (setup_stream(c,fd,&w,&h,&padH)<0){ close(fd); usleep(300000); continue; }
+        if (setup_stream(c,fd,&w,&h,&padH)<0){ cam_fail(c, "set format"); if (c->sd_fd >= 0) { close(c->sd_fd); c->sd_fd = -1; } close(fd); cam_dev_unlock(); usleep(300000); continue; }
 
         struct v4l2_requestbuffers rb; memset(&rb,0,sizeof rb);
         rb.count=NBUF; rb.type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE; rb.memory=V4L2_MEMORY_MMAP;
-        if (xioctl(fd,VIDIOC_REQBUFS,&rb)<0){ close(fd); usleep(300000); continue; }
+        if (xioctl(fd,VIDIOC_REQBUFS,&rb)<0){ cam_fail(c, "REQBUFS"); if (c->sd_fd >= 0) { close(c->sd_fd); c->sd_fd = -1; } close(fd); cam_dev_unlock(); usleep(300000); continue; }
         void *map[NBUF]; uint32_t maplen[NBUF]; int mapped=0;
         for (unsigned b=0;b<rb.count;b++){
             struct v4l2_buffer buf; struct v4l2_plane pl; memset(&buf,0,sizeof buf); memset(&pl,0,sizeof pl);
@@ -415,10 +436,14 @@ static void *cam_thread(void *arg)
         }
         int type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
         if (mapped!=(int)rb.count || xioctl(fd,VIDIOC_STREAMON,&type)<0){
+            cam_fail(c, mapped!=(int)rb.count ? "buffer map" : "STREAMON");
             for(int b=0;b<mapped;b++) munmap(map[b],maplen[b]);
-            close(fd); usleep(300000); continue;
+            if (c->sd_fd >= 0) { close(c->sd_fd); c->sd_fd = -1; }
+            close(fd); cam_dev_unlock(); usleep(300000); continue;
         }
-        blog("cam %s: streaming (%s)", c->dev, c->mode == CAM_LIVE ? "live" : "signal watch");
+        cam_dev_unlock();
+        blog("cam %s: streaming (%s)%s", c->dev, c->mode == CAM_LIVE ? "live" : "signal watch", c->fails ? " after failed attempts" : "");
+        c->fails = 0;
 
         uint32_t last_conv = 0, last_sig = 0, last_probe = 0;
         const uint32_t MIN_INTERVAL = 50;   /* ~20fps cap: smooth camera preview while leaving CPU headroom */
@@ -478,11 +503,13 @@ static void *cam_thread(void *arg)
             }
             xioctl(fd,VIDIOC_QBUF,&buf);   /* always requeue to keep stream flowing */
         }
+        cam_dev_lock();
         xioctl(fd,VIDIOC_STREAMOFF,&type);
         if (c->ae_exp_id && c->exp_cur > 0 && c->gain_cur > 0) { c->saved_exp = c->exp_cur; c->saved_gain = c->gain_cur; }
         if (c->sd_fd >= 0) { close(c->sd_fd); c->sd_fd = -1; }
         for(int b=0;b<mapped;b++) munmap(map[b],maplen[b]);
         close(fd);
+        cam_dev_unlock();
         c->live = 0; c->luma_ok = c->is_front;      /* no stale "signal" while the camera is off */
         if (c->run && c->mode == CAM_OFF) blog("cam %s: standby", c->dev);
     }

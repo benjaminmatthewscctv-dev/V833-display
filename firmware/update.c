@@ -294,6 +294,14 @@ static void *client_thread(void *a)
         else { reply(fd, "ERR settable: hostname audio_out volume gps_full brightness radar_tone cam_standby front_cam ui_click vdec vdec_fmt vdec_import vdec_settle vdec_copy cam_reset"); goto done; }
         cfg_save(); blog("update: set %s=%s", key2, val); reply(fd, "DONE %s=%s", key2, val); goto done;
     }
+    if (!strcmp(cmd, "shot")) {                /* the screen as it is now: /tmp/ui.bgra (800x360) + /tmp/ui_full.bgra (1600x720), fetched with cmd=get */
+        unlink("/tmp/ui.bgra"); unlink("/tmp/ui_full.bgra");
+        ui_screenshot_request();
+        int ok = 0;
+        for (int i = 0; i < 60 && !ok; i++) { usleep(50000); ok = file_size("/tmp/ui_full.bgra") == (long)UI_W * UI_H * 4; }
+        if (ok) reply(fd, "DONE shot /tmp/ui.bgra 800x360 BGRA, /tmp/ui_full.bgra %dx%d BGRA", UI_W, UI_H); else reply(fd, "ERR no screenshot");
+        goto done;
+    }
     if (!strcmp(cmd, "dmesg")) {               /* the kernel log ring (read-only) */
         char *kb = malloc(32768); int n = kb ? klogctl(3, kb, 32767) : -1;
         if (n < 0) { free(kb); reply(fd, "ERR klogctl (%d)", errno); goto done; }

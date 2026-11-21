@@ -221,6 +221,7 @@ void blog(const char *fmt, ...)
     log_g++;
     pthread_mutex_unlock(&log_mx);
     fputs(b, stdout); fputc('\n', stdout); fflush(stdout);
+    sd_log_line(b);                      /* the per-boot file on the card: what is left to read after a reset */
 }
 int blog_count(void) { return log_cnt; }
 const char *blog_line(int i)

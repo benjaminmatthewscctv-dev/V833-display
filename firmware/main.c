@@ -62,6 +62,12 @@ static void on_crash(int sig, siginfo_t *si, void *ctx)
         }
     }
     if (fd >= 0) close(fd);
+    {   /* /tmp is gone after the reset that follows: keep a copy on the card */
+        int in = open("/tmp/bimo_crash.txt", O_RDONLY), out = open("/mnt/sd/bimo/logs/crash_last.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        char buf[512]; ssize_t r;
+        if (in >= 0 && out >= 0) { while ((r = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)r) != r) break; fsync(out); }
+        if (in >= 0) close(in); if (out >= 0) close(out);
+    }
     signal(sig, SIG_DFL); raise(sig);
 }
 static void install_crash_handler(void)

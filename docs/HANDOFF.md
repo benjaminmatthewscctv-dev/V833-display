@@ -330,7 +330,7 @@ Benjamin's phone mirror showed blues as yellow; the globe's CYAN marker had alwa
 "colours are faithful" check compared channel means, which a swap barely moves; compare per pixel against a Cb/Cr-swapped
 reference next time. The camera (AWB) path is separate and unaffected.
 
-## 8m. 1.2.0: idle and smoothness pass (2026-11-21, built, NOT yet run on the display)
+## 8m. 1.2.0: idle and smoothness pass (2026-11-21; on the display since 8p)
 
 Goal: a smooth map / mirror and a cooler, quieter idle. Baseline = tag `pre-optimize-20261121` (the 2 Nov build, also kept as
 `firmware/bimo.preopt` + `bimo.dbg.preopt`); the work is on branch `optimize-smooth-idle`.
@@ -394,7 +394,7 @@ To rerun the emulator scenario (WSL distro with `qemu-arm-static`, as an unprivi
 `python tools/emu/make_frames.py <frames dir>` (needs Pillow), then in WSL
 `python3 tools/emu/run_scenario.py firmware/bimo new <frames dir> <out dir>`.
 
-## 8n. 1.3.0: a home screen and a rail for driving (2026-11-21, built, NOT yet run on the display)
+## 8n. 1.3.0: a home screen and a rail for driving (2026-11-21; on the display since 8p)
 
 Asked for: a dashboard and a way of selecting things that are comfortable for someone who drives a lot and mostly wants the
 map. Checked the same way as 8m (the ARM binary under qemu, `tools/emu/drive_ui.py` taps every new target and dumps the
@@ -420,7 +420,7 @@ screens); how it feels under a real finger is still to be judged on the panel.
   the close button 72x60 (was 44x36); "ahead" rows cut from six to four to make the room. The WHERE TO? box lifts fully
   clear of the keyboard.
 - A toast no longer swallows a touch meant for what is under it.
-- One more font size in the LVGL build (Montserrat 48, `F_HUGE`: speed, rail and tile icons); the binary grew by 100 KB.
+- Montserrat 48 was added for the speed and the icons and taken out again in 8p (it does not fit the flash slot).
 - `CONTENT_W` is 1424, not the 1464 its comment claimed.
 
 **Android Auto on the display itself** (asked 2026-11-21): not attempted. What it would take: the head-unit side of the
@@ -433,7 +433,7 @@ The firmware has no TLS or protobuf code, and none of it can be exercised withou
 The route already built does the same job without Google's handshake: DeckD's "BIMO display" tool mirrors the phone as
 H.264 with touch back, media audio and GPS, and the display takes it full screen like a head unit (8c, commit b3bb9ff).
 
-## 8o. 1.4.0: favorites, recent lookups, a front camera switch (2026-11-21, built, NOT yet run on the display)
+## 8o. 1.4.0: favorites, recent lookups, a front camera switch (2026-11-21; on the display since 8p)
 
 - **Places** (`view_gps.c` holds the lists, `view_deck.c` shows them). Two lists of up to six texts each in `/etc/bimo.conf`
   (so they are in the SD config backup too): `nav_recent0..5`, the last destinations sent from the display, newest first
@@ -455,6 +455,63 @@ H.264 with touch back, media audio and GPS, and the display takes it full screen
   and five 101x62 buttons (GRID, REAR AUTO, FULL, SNAPSHOT, FRONT CAM).
 - `tools/emu/drive_ui.py` walks all of it (favorite, recent, PLACES rows, EDIT / SAVE / REMOVE, FRONT CAM) and checks the
   commands that reach the deck node and what lands in the config file.
+
+## 8p. 1.4.0 on the display: flashed 2026-11-21, and what the hardware said first
+
+**Flashed to NOR and booted from it** (`--install --reboot`, 249 blocks, md5 78989446..., the usual first-verify mismatch and
+one rewrite). Everything in 8m-8o is now running on the display. Measured there with the same commands before and after
+(`/proc/stat`, `/proc/self/stat`, `thermal_zone0`, 60 s windows, room temperature, parked):
+
+| | 1.1.0 (2 Nov build) | 1.4.0 |
+|---|---|---|
+| home screen: CPU of the whole board | 99.4 % (front camera converted and redrawn at 26 fps) | 1.5-1.7 % |
+| home screen: UI loop passes / screen flips per 30 s | 9270 / 778 | ~990 (33 a second) / ~60 |
+| GPS map view, map parked (0.1-0.3 fps): CPU | 4.5 % (15500 loop passes per 30 s) | 2.0 % (980) |
+| SoC temperature after a few minutes on the home screen | 49 C | 44-45 C |
+| map frame, hardware path | decode 8 ms, G2D 3 ms | decode 7-10 ms, G2D 3-4 ms |
+| CAMS view, both cameras live | (the same work the old home screen did) | 100 % CPU: conversion + three canvases is all this core has |
+
+A 105-frame burst of 1136x720 test frames at 13 fps was shown frame for frame (the relay cut the connection after 8 s,
+see below). The kernel offers only the `performance` governor at 1.2 GHz, so there is nothing to tune there.
+Not judged: how the touch-down selection and the bigger targets feel under a real finger, and a moving map.
+
+What only the hardware could show, and what was done about it:
+
+- **The flash slot is 1 MB exactly** (`update.c MAX_BIN`, 256 blocks at the end of the extend partition) and the 2 Nov
+  build already filled it to within 1.4 KB. 1.2.0-1.4.0 as built in 8m-8o were 1.05-1.16 MB: the old firmware's updater
+  refused them (the upload is cut while still sending, which shows as a connection abort in `bimo-update.py`).
+  Now 1,018,492 bytes: Montserrat 48 is gone again (`F_HUGE` = the 40 px font, -100 KB) and LVGL's software renderer is
+  built without the pixel formats nothing here draws to (RGB565, RGB565A8, L8, AL88, I1: -45 KB; RGB888 has to stay, the
+  XRGB8888 path uses it; screenshots under qemu were pixel-identical before and after). `build.sh` now fails when the
+  binary is over the slot. **About 30 KB are left for everything that comes next.**
+- **Starting and stopping the two capture devices at the same moment can stop the kernel dead.** With cameras now closed
+  outside CAMS (8m) the two capture threads closed `/dev/video0` and `/dev/video1` 13 ms apart on leaving the view; on the
+  ~58th such cycle the log ends there and the watchdog reset the board 16 s later; earlier, on the 3rd cycle, the rear
+  device would not start again. `camera.c` now does device start (open..STREAMON) and stop (STREAMOFF..close) for one
+  camera at a time with 250 ms between two such operations (`cam_dev_lock`): 131 open / close cycles of both cameras
+  since, no failure. A failed start is now logged with the step and errno (`cam ...: STREAMON failed ...`). The kernel
+  log confirms the point of standby: `[tp9950]CSI_SUBDEV_PWR_OFF!` on each close. If a camera ever misbehaves again,
+  `--set cam_standby=0` keeps them open (no conversion, so the CPU saving stays).
+- **A restart of the app no longer reloads the Wi-Fi driver.** One trial restart ended in a watchdog reset about 16 s after
+  it began (no log survived, see the next point; either the driver reload or a camera thread stuck in the kernel keeping
+  `/dev/watchdog0` open). `net.c` now keeps a station link that is already associated to the configured network with an
+  address (`wifi: kept the link that was up`): an update or RESTART no longer drops the network for ten seconds, and
+  nodes are back within a second. Eight restarts in a row since, all clean. A cold boot still brings Wi-Fi up from
+  scratch (13 s to the first node).
+- **The per-boot log on the SD card never held more than its first lines**: `sd_log_line()` existed and nothing called it.
+  `blog()` now writes every line to it, and the card thread syncs the file (every 200 ms in the first 30 s, then every
+  second), so `/mnt/sd/bimo/logs/bimo_NNNN.log` is what to read after a reset: that is how the camera hang was found.
+  The crash handler also copies its report to `/mnt/sd/bimo/logs/crash_last.txt`.
+- `bimo-update.py --shot file.png`: what the display shows right now (firmware `cmd=shot`), no adb needed.
+
+How the display is reached at home now: it joins the cyberdeck's `BIMO-NAV` network (10.88.0.10; the Pi routes to it
+through 192.168.77.2) and the Pi relays 5833-5836 on its own home-Wi-Fi address. The relay closes a connection after
+about 8 s and sometimes resets one, so anything long (an install, a stream test, a stress loop) is better run on the Pi
+itself: `python3 bimo-update.py --host 10.88.0.10 --install --reboot <binary>`.
+
+Seen and left alone: the front camera's auto-exposure hunts in this light (luma 31 at exposure 18000 / gain 18, then 190,
+then back; it was doing that under 1.1.0 too), and USB NCM to whatever Windows host the display is plugged into still
+logs "Wrong NDP SIGN".
 
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the

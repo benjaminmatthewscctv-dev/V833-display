@@ -41,4 +41,7 @@ cd "$HERE"
 "$CC" $CFLAGS $APP "$OBJ/liblvgl.a" $LDFLAGS -o "$HERE/bimo"
 cp -f "$HERE/bimo" "$HERE/bimo.dbg"; "$STRIP" "$HERE/bimo" || true
 ls -la "$HERE/bimo"
-echo "BUILD OK -> firmware/bimo"
+# the display keeps the binary in the last 256 blocks of the extend partition: 1 MB exactly (update.c MAX_BIN, deploy/install-bimo.ps1)
+SIZE=$(wc -c < "$HERE/bimo"); LIMIT=$((256 * 4096))
+if [ "$SIZE" -gt "$LIMIT" ]; then echo "TOO BIG: $SIZE bytes, the flash slot holds $LIMIT (over by $((SIZE - LIMIT))). It will be refused by the updater."; exit 1; fi
+echo "BUILD OK -> firmware/bimo ($SIZE bytes, $((LIMIT - SIZE)) to spare in the 1 MB flash slot)"

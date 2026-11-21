@@ -24,7 +24,20 @@ static void publish(void) { pthread_mutex_lock(&pub_mx); st_pub = st; pthread_mu
 static pthread_cond_t ap_cv;             /* wakes the card thread; initialised in sd_init on the monotonic clock (no RTC here: the wall clock can jump) */
 static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 static FILE *logf = NULL;
-static int log_lines = 0;
+static volatile int log_lines = 0;
+/* logf has its own small lock, so a log line is never dropped because the card thread is busy under mx. The card thread
+ * pushes the lines to the card itself (fflush + fsync), every 200 ms for the first 30 s after start and once a second
+ * after that: a line survives a reset or a hang that comes a moment later. */
+static pthread_mutex_t logf_mx = PTHREAD_MUTEX_INITIALIZER;
+static void log_close(void) { pthread_mutex_lock(&logf_mx); if (logf) { fclose(logf); logf = NULL; } pthread_mutex_unlock(&logf_mx); }
+static void log_sync(void)
+{
+    if (!log_lines) return;
+    pthread_mutex_lock(&logf_mx);
+    int fd = -1; if (logf) { fflush(logf); fd = dup(fileno(logf)); } log_lines = 0;
+    pthread_mutex_unlock(&logf_mx);
+    if (fd >= 0) { fsync(fd); close(fd); }
+}
 static unsigned boot_id = 0;
 static volatile int backup_dirty = 0;
 
@@ -96,13 +109,14 @@ static void open_log(void)
     if (!c) c = fopen(SD_DIR "/logs/boot_count", "w+");
     if (c) { if (fscanf(c, "%u", &boot_id) != 1) boot_id = 0; boot_id++; rewind(c); fprintf(c, "%u\n", boot_id); fclose(c); }
     char p[96]; snprintf(p, sizeof p, SD_DIR "/logs/bimo_%04u.log", boot_id);
-    logf = fopen(p, "a");
-    if (logf) {
+    FILE *nf = fopen(p, "a");
+    if (nf) {
         time_t now = time(NULL); char ts[40]; strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", localtime(&now));
-        fprintf(logf, "==== BIMO Command OS %s boot %u  %s ====\n", BIMO_VERSION, boot_id, ts);
+        fprintf(nf, "==== BIMO Command OS %s boot %u  %s ====\n", BIMO_VERSION, boot_id, ts);
         /* replay what is already in the ring so the file has the boot sequence */
-        for (int i = blog_count() - 1; i >= 0; i--) fprintf(logf, "%s\n", blog_line(i));
-        fflush(logf);
+        for (int i = blog_count() - 1; i >= 0; i--) fprintf(nf, "%s\n", blog_line(i));
+        fflush(nf); fsync(fileno(nf));
+        pthread_mutex_lock(&logf_mx); logf = nf; pthread_mutex_unlock(&logf_mx);
         blog("sd: logging to %s", p);
     }
     /* prune: keep the newest 30 log files (names sort by boot number) */
@@ -136,7 +150,7 @@ int sd_format(char *msg, int n)
 {
     pthread_mutex_lock(&mx);
     if (!dev_present()) { pthread_mutex_unlock(&mx); snprintf(msg, n, "no card"); return -1; }
-    if (logf) { fclose(logf); logf = NULL; }
+    log_close();
     umount2(SD_MNT, MNT_DETACH); umount2(SD_MNT, 0);
     st.mounted = 0; st.total_mb = st.free_mb = 0;
     blog("sd: formatting /dev/mmcblk0 (FAT32, label BIMO)");
@@ -167,7 +181,7 @@ static void sd_poll(void)
     int present = dev_present();
     if (st.mounted && !present) {
         blog("sd: card removed");
-        if (logf) { fclose(logf); logf = NULL; }
+        log_close();
         umount2(SD_MNT, MNT_DETACH);
         st.mounted = 0; st.total_mb = st.free_mb = 0;
     } else if (!st.mounted && present) {
@@ -175,7 +189,6 @@ static void sd_poll(void)
     } else if (st.mounted) {
         if (backup_dirty) do_backup_files();
         static int tick = 0; if (++tick % 10 == 0) refresh_space();
-        if (logf && log_lines) { fflush(logf); log_lines = 0; }
     }
     st.present = present;
     publish();
@@ -217,12 +230,14 @@ static void append_one(const char *path, const char *header, const char *line)
 static void *sd_thread(void *a)
 {
     (void)a;
-    uint32_t last_poll = tick_ms();
+    uint32_t last_poll = tick_ms(), t_start = last_poll;
     for (;;) {
         char path[80], header[80], line[200]; int have = 0;
         pthread_mutex_lock(&ap_mx);
         if (!ap_n) {
-            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_sec += 1;
+            long ms = tick_ms() - t_start < 30000 ? 200 : 1000;         /* start-up is when a log line is most worth keeping */
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_nsec += ms * 1000000L; if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
             pthread_cond_timedwait(&ap_cv, &ap_mx, &ts);
         }
         if (ap_n) {
@@ -231,6 +246,7 @@ static void *sd_thread(void *a)
         }
         pthread_mutex_unlock(&ap_mx);
         if (have) append_one(path, header, line);
+        log_sync();
         if (tick_ms() - last_poll >= 1000) { last_poll = tick_ms(); sd_poll(); }
     }
     return NULL;
@@ -239,9 +255,9 @@ static void *sd_thread(void *a)
 void sd_log_line(const char *line)
 {
     if (!logf) return;
-    if (pthread_mutex_trylock(&mx) != 0) return;     /* never block the logger */
+    pthread_mutex_lock(&logf_mx);                    /* held for a buffered write only: the card thread does the syncing */
     if (logf) { fputs(line, logf); fputc('\n', logf); log_lines++; }
-    pthread_mutex_unlock(&mx);
+    pthread_mutex_unlock(&logf_mx);
 }
 
 const char *sd_snapshot(const uint32_t *xrgb, int w, int h, const char *tag, char *out, int n)
