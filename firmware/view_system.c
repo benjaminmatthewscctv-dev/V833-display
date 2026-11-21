@@ -9,7 +9,7 @@
 static lv_obj_t *tabs[4], *pages[4];
 static lv_obj_t *aout_btn[3];
 static lv_obj_t *mode_btn[3], *ta_ap_ssid, *ta_ap_pass, *ta_sta_ssid, *ta_sta_pass, *sw_usb, *lbl_net_phase, *kv_ip, *kv_mac, *kv_usb, *scan_list;
-static lv_obj_t *sl_bright, *sl_vol, *sw_take, *sw_touch, *sw_tone, *sw_fill, *sw_sens;
+static lv_obj_t *sl_bright, *sl_vol, *sw_take, *sw_touch, *sw_tone, *sw_fill, *sw_sens, *sw_click;
 static lv_obj_t *kv_bssid, *kv_ver, *kv_up, *kv_mem, *kv_cpu, *kv_build, *kv_touch, *kv_sd, *log_lbl, *chart;
 void touch_stats(int *presses, int *x, int *y, int *down);   /* main.c */
 static lv_chart_series_t *ser_cpu;
@@ -70,6 +70,7 @@ static void sw_cb(lv_event_t *e)
     if (o == sw_take) { g_cfg.rear_takeover = on; ui_set_cam_pause_for_view(); }
     else if (o == sw_touch) g_cfg.mirror_touch = on;
     else if (o == sw_tone) g_cfg.radar_tone = on;
+    else if (o == sw_click) g_cfg.ui_click = on;
     else if (o == sw_fill) { g_cfg.mirror_fit = on; mirror_set_fill(on); }
     else if (o == sw_sens) {
         g_cfg.touch_hi_sens = on;
@@ -306,6 +307,7 @@ void view_system_build(lv_obj_t *c)
     sw_touch = sw(d1, "Forward touches to the mirrored device", g_cfg.mirror_touch);
     sw_fill = sw(d1, "Mirror: fill the screen (crop) instead of fit (letterbox)", g_cfg.mirror_fit);
     sw_tone = sw(d1, "Audible radar alerts", g_cfg.radar_tone);
+    sw_click = sw(d1, "Tick sound when a rail button or HOME tile is selected", g_cfg.ui_click);
     ui_caption(d1, "AUDIO OUTPUT  (BIMO's voice, phone media, alerts)");
     lv_obj_t *arow = ui_flex_row(d1, 620, 40, 8);
     static const char *an[3] = { "AUTO", "SPEAKER", "CAR 3.5 mm" };

@@ -1,5 +1,9 @@
-/* view_deck.c - DECK: the home dashboard. Links, live front camera, rea
- * thumbnail, BIMO quick telemetry, system meters, radar status, event feed. */
+/* view_deck.c - HOME (view index V_DECK). Two pages:
+ *  - the drive page, shown whenever HOME is selected: one big NAVIGATE tile (next turn, speed), four GO TO buttons (the
+ *    last destinations, one tap each) and a large tile for every other view with its state in a line or two. Everything
+ *    on it is sized to be hit without aiming and acts on touch-down;
+ *  - the status page (the STATUS tile): the former dashboard - links, nodes, events, camera boxes, BIMO quick telemetry,
+ *    system meters, radar status. */
 #include "ui_internal.h"
 #include <stdio.h>
 #include <string.h>
@@ -58,7 +62,189 @@ static lv_obj_t *section(lv_obj_t *p, const char *t)
     return l;
 }
 
-void view_deck_build(lv_obj_t *c)
+/* ======================= the drive page ======================= */
+#define DL_W   680                      /* left block: navigation */
+#define DR_X   692                      /* right block: the other views, 4 x 2 (692 + 4 x 174 + 3 x 12 = CONTENT_W) */
+#define TILE_W 174
+#define TILE_H 318
+static lv_obj_t *pg_drive, *pg_status;
+static lv_obj_t *nv_head, *nv_line1, *nv_line2, *nv_speed, *nv_limit;
+static lv_obj_t *dest_btn[4], *dest_cap[4], *dest_lbl[4];
+enum { T_MIRROR, T_CAMS, T_RADAR, T_BIMO, T_DECKPC, T_STUDIO, T_SYSTEM, T_STATUS, T_N };
+static const struct { int view; const char *icon, *name; } TILES[T_N] = {
+    { V_MIRROR,    LV_SYMBOL_IMAGE,    "MIRROR"  }, { V_CAMS,   LV_SYMBOL_VIDEO, "CAMS" },
+    { V_RADAR,     LV_SYMBOL_WARNING,  "RADAR"   }, { V_BIMO,   LV_SYMBOL_EYE_OPEN, "BIMO" },
+    { V_CYBERDECK, LV_SYMBOL_KEYBOARD, "DECK PC" }, { V_STUDIO, LV_SYMBOL_AUDIO, "STUDIO" },
+    { V_SYSTEM,    LV_SYMBOL_SETTINGS, "SYSTEM"  }, { -1,       LV_SYMBOL_LIST,  "STATUS" },
+};
+static lv_obj_t *tl_icon[T_N], *tl_sub[T_N];
+
+static lv_obj_t *page(lv_obj_t *parent)
+{
+    lv_obj_t *p = lv_obj_create(parent);
+    lv_obj_set_size(p, lv_pct(100), lv_pct(100)); lv_obj_set_pos(p, 0, 0);
+    lv_obj_set_style_bg_opa(p, LV_OPA_TRANSP, 0); lv_obj_set_style_border_width(p, 0, 0);
+    lv_obj_set_style_pad_all(p, 0, 0); lv_obj_set_style_radius(p, 0, 0);
+    lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+    return p;
+}
+static void show_status(int on)
+{
+    if (on) { lv_obj_clear_flag(pg_status, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(pg_drive, LV_OBJ_FLAG_HIDDEN); }
+    else    { lv_obj_add_flag(pg_status, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(pg_drive, LV_OBJ_FLAG_HIDDEN); }
+}
+/* a drive target: a button that reacts to touch-down. Pressed, it keeps its own colours (lighter panel, accent border)
+ * so the coloured icon and the status lines stay readable under the finger. */
+static lv_obj_t *target(lv_obj_t *p, int x, int y, int w, int h, const char *name, lv_color_t accent, lv_event_cb_t cb, void *ud)
+{
+    lv_obj_t *b = ui_button(p, name, w, h, accent);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_style_radius(b, 10, 0);
+    lv_obj_set_style_bg_color(b, C_PANEL, 0);
+    lv_obj_set_style_bg_color(b, C_LINE2, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(b, accent, LV_STATE_PRESSED); lv_obj_set_style_border_width(b, 3, LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(b, C_FG, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_PRESSED, ud);
+    return b;
+}
+static void nav_tile_cb(lv_event_t *e) { (void)e; ui_show_view(V_GPS); ui_tap_done(); }
+static void tile_cb(lv_event_t *e)
+{
+    int v = (int)(intptr_t)lv_event_get_user_data(e);
+    if (v < 0) show_status(1); else ui_show_view(v);
+    ui_tap_done();
+}
+static void dest_cb(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    nav_t nv; hub_nav(&nv);
+    if (i == 3) {                                   /* the fourth button: stop the running route, or type a new place */
+        if (nv.active) view_gps_stop();
+        else { ui_show_view(V_GPS); view_gps_search(); }
+    } else if (g_cfg.nav_recent[i][0]) {
+        if (view_gps_go(g_cfg.nav_recent[i]) == 0) ui_show_view(V_GPS);
+    } else { ui_show_view(V_GPS); view_gps_search(); }
+    ui_tap_done();
+}
+static void drive_build(lv_obj_t *c)
+{
+    /* ---- NAVIGATE: the biggest thing on the screen ---- */
+    lv_obj_t *nt = target(c, 0, 0, DL_W, 316, "NAVIGATE", C_ACCENT, nav_tile_cb, NULL);
+    lv_obj_set_style_border_color(nt, C_ACCENT, 0); lv_obj_set_style_border_width(nt, 2, 0);
+    lv_obj_t *l = lv_obj_get_child(nt, 0);
+    lv_obj_set_style_text_font(l, F_XL, 0); lv_obj_set_style_text_letter_space(l, 3, 0); lv_obj_align(l, LV_ALIGN_TOP_LEFT, 96, 34);
+    l = ui_label(nt, LV_SYMBOL_GPS, F_HUGE, C_ACCENT); lv_obj_align(l, LV_ALIGN_TOP_LEFT, 28, 24);
+    nv_speed = ui_label(nt, "--", F_HUGE, C_FG); lv_obj_align(nv_speed, LV_ALIGN_TOP_RIGHT, -96, 22);
+    l = ui_label(nt, "MPH", F_MD, C_MUTED); lv_obj_align(l, LV_ALIGN_TOP_RIGHT, -28, 48);
+    nv_limit = ui_label(nt, "", F_MD, C_FG2); lv_obj_align(nv_limit, LV_ALIGN_TOP_RIGHT, -28, 84);
+    nv_head = ui_label(nt, "Open the map", F_XXL, C_FG);              /* distance to the next turn, or the invitation */
+    lv_obj_align(nv_head, LV_ALIGN_TOP_LEFT, 28, 112);
+    nv_line1 = ui_label(nt, "", F_XL, C_FG);                          /* the next turn, two lines at most */
+    lv_obj_set_width(nv_line1, DL_W - 56); lv_obj_set_height(nv_line1, 70); lv_label_set_long_mode(nv_line1, LV_LABEL_LONG_WRAP);
+    lv_obj_align(nv_line1, LV_ALIGN_TOP_LEFT, 28, 170);
+    nv_line2 = ui_label(nt, "", F_LG, C_FG2);
+    lv_obj_set_width(nv_line2, DL_W - 56); lv_label_set_long_mode(nv_line2, LV_LABEL_LONG_DOT);
+    lv_obj_align(nv_line2, LV_ALIGN_TOP_LEFT, 28, 264);
+
+    /* ---- GO TO: the last three destinations, and NEW DESTINATION / STOP ROUTE ---- */
+    for (int i = 0; i < 4; i++) {
+        int w = (DL_W - 12) / 2, h = 152;
+        dest_btn[i] = target(c, (i % 2) * (w + 12), 332 + (i / 2) * (h + 12), w, h, "", i == 3 ? C_INFO : C_OK, dest_cb, (void *)(intptr_t)i);
+        dest_lbl[i] = lv_obj_get_child(dest_btn[i], 0);
+        lv_obj_set_style_text_font(dest_lbl[i], F_XL, 0); lv_obj_set_style_text_letter_space(dest_lbl[i], 0, 0);
+        lv_obj_set_width(dest_lbl[i], w - 36); lv_obj_set_height(dest_lbl[i], 100); lv_label_set_long_mode(dest_lbl[i], LV_LABEL_LONG_WRAP);
+        lv_obj_align(dest_lbl[i], LV_ALIGN_TOP_LEFT, 18, 40);
+        dest_cap[i] = ui_caption(dest_btn[i], i == 3 ? "" : "GO TO"); lv_obj_align(dest_cap[i], LV_ALIGN_TOP_LEFT, 18, 14);
+    }
+
+    /* ---- every other view: a tile with its state ---- */
+    for (int i = 0; i < T_N; i++) {
+        lv_obj_t *b = target(c, DR_X + (i % 4) * (TILE_W + 12), (i / 4) * (TILE_H + 12), TILE_W, TILE_H, TILES[i].name, C_ACCENT, tile_cb, (void *)(intptr_t)TILES[i].view);
+        lv_obj_t *nm = lv_obj_get_child(b, 0);
+        lv_obj_set_style_text_font(nm, F_XL, 0); lv_obj_set_style_text_letter_space(nm, 0, 0); lv_obj_align(nm, LV_ALIGN_TOP_LEFT, 16, 96);
+        tl_icon[i] = ui_label(b, TILES[i].icon, F_HUGE, C_FG2); lv_obj_align(tl_icon[i], LV_ALIGN_TOP_LEFT, 16, 24);
+        tl_sub[i] = ui_label(b, "", F_LG, C_FG2);
+        lv_obj_set_width(tl_sub[i], TILE_W - 26); lv_obj_set_height(tl_sub[i], 164); lv_label_set_long_mode(tl_sub[i], LV_LABEL_LONG_WRAP);
+        lv_obj_align(tl_sub[i], LV_ALIGN_TOP_LEFT, 16, 142);
+    }
+}
+static void tile_set(int i, const char *txt, lv_color_t col) { ui_text(tl_sub[i], txt); ui_text_color(tl_icon[i], col); }
+/* the drive page's texts: called once a second and whenever the hub's navigation / position / radar state moves */
+static void drive_refresh(void)
+{
+    char b[160];
+    nav_t nv; hub_nav(&nv);
+    radar_t r; hub_radar(&r);
+    road_t rd; hub_road(&rd);
+    gps_fix_t g; int st = hub_gps_best(&g, "");
+    int mph = gps_speed_mph();
+    if (mph >= 0) ui_textf(nv_speed, "%d", mph); else ui_text(nv_speed, "--");
+    int lim = (rd.ms && tick_ms() - rd.ms < 30000 && rd.limit > 0) ? rd.limit : r.limit;
+    if (lim > 0) { ui_textf(nv_limit, "LIMIT %d", lim); ui_text_color(nv_limit, (mph > lim + 5) ? C_ALERT : C_FG2); } else ui_text(nv_limit, "");
+    ui_text_color(nv_speed, (lim > 0 && mph > lim + 5) ? C_ALERT : C_FG);
+    if (nv.active) {
+        ui_text(nv_head, nv.dist[0] ? nv.dist : "On route"); ui_text_color(nv_head, C_ACCENT);
+        ui_text(nv_line1, nv.step[0] && strcmp(nv.step, "--") ? nv.step : "waiting for a fix");
+        ui_textf(nv_line2, "to %s  ·  %s left  ·  ETA %s", nv.dest, nv.remaining, nv.eta);
+    } else {
+        ui_text(nv_head, "Open the map"); ui_text_color(nv_head, C_FG);
+        ui_text(nv_line1, "");
+        if (st < 0) ui_text(nv_line2, "no position source yet");
+        else if (st == 0) ui_textf(nv_line2, "%s: waiting for a fix  ·  %d satellites", g.src, g.sats);
+        else ui_textf(nv_line2, "%s fix  ·  %d satellites%s%s", g.src, g.sats, nv.where[0] ? "  ·  " : "", nv.where);
+    }
+    for (int i = 0; i < 3; i++) {
+        int have = g_cfg.nav_recent[i][0] != 0;
+        ui_text(dest_cap[i], have ? "GO TO" : "NO PLACE SAVED YET");
+        ui_text(dest_lbl[i], have ? g_cfg.nav_recent[i] : "New destination");
+        ui_text_color(dest_lbl[i], have ? C_FG : C_MUTED);
+    }
+    ui_text(dest_cap[3], nv.active ? "ROUTE RUNNING" : "KEYBOARD");
+    ui_text(dest_lbl[3], nv.active ? LV_SYMBOL_STOP "  STOP ROUTE" : LV_SYMBOL_KEYBOARD "  NEW DESTINATION");
+    ui_text_color(dest_lbl[3], nv.active ? C_ALERT : C_INFO);
+
+    /* tiles */
+    mirror_src_t ms[6]; int n = mirror_sources(ms, 6), act = mirror_active(), shown = 0, screens = 0;
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(ms[i].role, "map")) continue;
+        screens++;
+        if (ms[i].id == act) { snprintf(b, sizeof b, "%s\n%dx%d\n%d.%d fps", ms[i].name, ms[i].src_w, ms[i].src_h, ms[i].fps_x10 / 10, ms[i].fps_x10 % 10); shown = 1; }
+    }
+    if (shown) tile_set(T_MIRROR, b, C_OK);
+    else if (screens) { snprintf(b, sizeof b, "%d screen%s waiting", screens, screens == 1 ? "" : "s"); tile_set(T_MIRROR, b, C_INFO); }
+    else tile_set(T_MIRROR, "no phone or screen", C_FG2);
+
+    int rear = cam_mode(g_rear) != CAM_OFF && cam_has_signal(g_rear);
+    tile_set(T_CAMS, rear ? "rear camera has a picture" : g_cfg.rear_takeover ? "standby\nrear opens by itself" : "standby", rear ? C_OK : C_FG2);
+
+    hub_client_t hc;
+    int has_radar = hub_client_by_role("radar", &hc) == 0 || (r.band[0] && strcmp(r.band, "-"));
+    if (r.alert) { snprintf(b, sizeof b, "ALERT\n%s  %s", r.band, r.dir); tile_set(T_RADAR, b, C_ALERT); }
+    else if (has_radar) tile_set(T_RADAR, r.muted ? "armed\nmuted" : "armed\nscanning", C_OK);
+    else tile_set(T_RADAR, "no detector", C_FG2);
+    ui_text_color(tl_sub[T_RADAR], r.alert ? C_ALERT : C_FG2);
+
+    static const struct { int tile; const char *role; } NODE[3] = { { T_BIMO, "bimo" }, { T_DECKPC, "deck" }, { T_STUDIO, "studio" } };
+    for (int k = 0; k < 3; k++) {
+        if (hub_client_by_role(NODE[k].role, &hc) == 0) {
+            int o = snprintf(b, sizeof b, "%s\nonline", hc.name);
+            for (int i = 0; i < hc.ntelem && i < 2 && o < (int)sizeof b - 48; i++) {
+                if (hc.telem[i].is_text) o += snprintf(b + o, sizeof b - (size_t)o, "\n%s %s", hc.telem[i].label, hc.telem[i].text);
+                else o += snprintf(b + o, sizeof b - (size_t)o, "\n%s %.*f%s", hc.telem[i].label, hc.telem[i].v == (int)hc.telem[i].v ? 0 : 1, hc.telem[i].v, hc.telem[i].unit);
+            }
+            tile_set(NODE[k].tile, b, C_OK);
+        } else tile_set(NODE[k].tile, "offline", C_FG2);
+    }
+    snprintf(b, sizeof b, "%d\xC2\xB0" "C\n%s", g_sys.temp_c,
+             g_net.wifi_up && g_net.wifi_ip[0] ? g_net.wifi_ip : !strcmp(g_net.wifi_mode, "off") ? "wifi off" : "wifi starting");
+    tile_set(T_SYSTEM, b, g_sys.temp_c >= 75 ? C_ALERT : g_sys.temp_c >= 70 ? C_WARN : C_FG2);
+    hub_client_t all[HUB_MAX_CLIENTS]; int nh = hub_clients(all, HUB_MAX_CLIENTS);
+    snprintf(b, sizeof b, "%d node%s\nlinks\nevents\nmeters", nh, nh == 1 ? "" : "s");
+    tile_set(T_STATUS, b, nh ? C_OK : C_FG2);
+}
+
+/* ======================= the status page (the former dashboard) ======================= */
+static void status_build(lv_obj_t *c)
 {
     /* ---- left column: links + nodes + events ---- */
     lv_obj_t *left = ui_panel(c, 418, CONTENT_H);
@@ -216,11 +402,26 @@ static void update_deck_radar(int force)
     ui_mark_dirty();
 }
 
+void view_deck_build(lv_obj_t *c)
+{
+    pg_status = page(c); status_build(pg_status); lv_obj_add_flag(pg_status, LV_OBJ_FLAG_HIDDEN);
+    pg_drive = page(c); drive_build(pg_drive);
+}
+/* selecting HOME (also while it is already shown) always lands on the drive page */
+void view_deck_shown(int visible) { if (visible && pg_drive) show_status(0); }
+
 void view_deck_tick(void)
 {
     update_cam(g_front, cv_prev, buf_prev, &seq_prev, PREV_W, PREV_H, pill_prev, 0);
     update_cam(g_rear, cv_thumb, buf_thumb, &seq_thumb, THUMB_W, THUMB_H, pill_thumb, 1);
     update_deck_radar(0);
+    static uint32_t s_nav, s_gps, s_hub, s_mir, s_rad, s_road;
+    radar_t r; hub_radar(&r);
+    uint32_t a = hub_nav_gen(), b = hub_gps_gen(), c = hub_gen(), d = mirror_gen(), e = hub_road_gen();
+    if (a != s_nav || b != s_gps || c != s_hub || d != s_mir || r.gen != s_rad || e != s_road) {
+        s_nav = a; s_gps = b; s_hub = c; s_mir = d; s_rad = r.gen; s_road = e;
+        drive_refresh();
+    }
 }
 
 void view_deck_slow(void)
@@ -304,4 +505,5 @@ void view_deck_slow(void)
       if (st < 0) { ui_text(kv_gps, "no source"); ui_text_color(kv_gps, C_MUTED); }
       else if (st == 0) { ui_textf(kv_gps, "%s  no fix  %d/%d sats", g.src, g.sats, g.vis); ui_text_color(kv_gps, C_WARN); }
       else { ui_textf(kv_gps, "%s  %d mph  %d sats", g.src, (int)(g.mph + 0.5), g.sats); ui_text_color(kv_gps, C_OK); } }
+    drive_refresh();
 }

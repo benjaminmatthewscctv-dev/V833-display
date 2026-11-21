@@ -13,7 +13,10 @@ net_status_t g_net;
 lv_obj_t    *g_views[V_COUNT];
 
 static lv_obj_t *topbar, *rail, *content;
-static lv_obj_t *rail_btn[V_COUNT];
+/* The rail: five large targets, the views wanted while driving. BIMO, DECK PC, STUDIO and SYSTEM open from the HOME tiles. */
+static const struct { int view; const char *name; } RAIL[] = { { V_DECK, "HOME" }, { V_GPS, "MAP" }, { V_MIRROR, "MIRROR" }, { V_CAMS, "CAMS" }, { V_RADAR, "RADAR" } };
+#define RAIL_N ((int)(sizeof RAIL / sizeof RAIL[0]))
+static lv_obj_t *rail_btn[sizeof RAIL / sizeof RAIL[0]];
 static lv_obj_t *lbl_clock, *lbl_temp;
 static lv_obj_t *chip_wifi, *chip_usb, *chip_mirror, *chip_nodes, *chip_radar;
 static lv_obj_t *toast, *toast_title, *toast_msg;
@@ -26,7 +29,7 @@ static uint32_t radar_gen_seen = 0, radar_last_tone = 0;
 extern volatile int g_dirty;      /* main.c: frame needed */
 
 static const view_def_t VIEWS[V_COUNT] = {
-    { "DECK",   LV_SYMBOL_HOME,     view_deck_build,       view_deck_tick,   view_deck_slow,   NULL },
+    { "DECK",   LV_SYMBOL_HOME,     view_deck_build,       view_deck_tick,   view_deck_slow,   view_deck_shown },
     { "MIRROR", LV_SYMBOL_IMAGE,    view_mirror_build,     view_mirror_tick, view_mirror_slow,             view_mirror_shown },
     { "CAMS",   LV_SYMBOL_VIDEO,    view_cams_build,       view_cams_tick,   NULL,             view_cams_shown },
     { "RADAR",  LV_SYMBOL_WARNING,  view_radar_build,      view_radar_tick,  view_radar_slow,  NULL },
@@ -509,7 +512,16 @@ void ui_keyboard_attach(lv_obj_t *ta)
 }
 
 /* ---------------- shell ---------------- */
-static void rail_cb(lv_event_t *e) { ui_show_view((int)(intptr_t)lv_event_get_user_data(e)); }
+/* Rail buttons and HOME tiles act on touch-down, not on release: this panel only reports a release by a 90 ms timeout,
+ * and a finger on a moving dashboard does not lift cleanly. ui_tap_done() then makes LVGL ignore the rest of that touch,
+ * so it cannot land on whatever the new view puts under the finger. */
+void ui_tap_done(void)
+{
+    lv_indev_t *in = lv_indev_active();
+    if (in) lv_indev_wait_release(in);
+    if (g_cfg.ui_click) audio_tone(1500, 22, 30);
+}
+static void rail_cb(lv_event_t *e) { ui_show_view((int)(intptr_t)lv_event_get_user_data(e)); ui_tap_done(); }
 
 static lv_obj_t *mk_chip(lv_obj_t *p, const char *icon)
 {
@@ -576,23 +588,25 @@ static void build_rail(lv_obj_t *scr)
     lv_obj_set_style_border_color(rail, C_LINE, 0); lv_obj_set_style_border_width(rail, 1, 0);
     lv_obj_set_flex_flow(rail, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(rail, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_top(rail, 6, 0);
-    lv_obj_set_style_pad_row(rail, 4, 0);
-    for (int i = 0; i < V_COUNT; i++) {
+    lv_obj_set_style_pad_top(rail, 6, 0); lv_obj_set_style_pad_bottom(rail, 6, 0);
+    lv_obj_set_style_pad_row(rail, 6, 0);
+    for (int i = 0; i < RAIL_N; i++) {
         lv_obj_t *b = lv_button_create(rail);
-        lv_obj_set_size(b, RAIL_W - 12, 70);          /* 9 x (70+4) fits the 668 px rail */
-        lv_obj_set_ext_click_area(b, 4);
+        lv_obj_set_width(b, RAIL_W - 12);
+        lv_obj_set_flex_grow(b, 1);                   /* the five share the rail: ~126 px tall, ~137 in the full-screen map */
+        lv_obj_set_ext_click_area(b, 3);
         btn_style(b, C_ACCENT);
+        lv_obj_set_style_radius(b, 8, 0);
         lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(b, 0, 0);
-        lv_obj_set_style_border_width(b, 1, LV_STATE_CHECKED);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(b, 1, 0); lv_obj_set_style_border_color(b, C_LINE, 0);
         lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_STATE_CHECKED);
-        lv_obj_t *ic = ui_label(b, VIEWS[i].icon, F_XL, C_FG2);
-        lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 8);
-        lv_obj_t *nm = ui_label(b, VIEWS[i].name, F_XS, C_MUTED);
-        lv_obj_set_style_text_letter_space(nm, 1, 0);
-        lv_obj_align(nm, LV_ALIGN_BOTTOM_MID, 0, -8);
-        lv_obj_add_event_cb(b, rail_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_t *ic = ui_label(b, VIEWS[RAIL[i].view].icon, F_HUGE, C_FG2);
+        lv_obj_align(ic, LV_ALIGN_CENTER, 0, -16);
+        lv_obj_t *nm = ui_label(b, RAIL[i].name, F_MD, C_FG2);
+        lv_obj_set_style_text_letter_space(nm, 2, 0);
+        lv_obj_align(nm, LV_ALIGN_CENTER, 0, 34);
+        lv_obj_add_event_cb(b, rail_cb, LV_EVENT_PRESSED, (void *)(intptr_t)RAIL[i].view);
         rail_btn[i] = b;
     }
 }
@@ -607,6 +621,7 @@ static void build_toast(lv_obj_t *scr)
     lv_obj_set_style_border_width(toast, 3, 0);
     lv_obj_set_style_radius(toast, 4, 0); lv_obj_set_style_pad_all(toast, 10, 0);
     lv_obj_clear_flag(toast, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(toast, LV_OBJ_FLAG_CLICKABLE);              /* a toast must not swallow a tap meant for the tile under it */
     toast_title = ui_label(toast, "", F_SM, C_INFO);
     lv_obj_align(toast_title, LV_ALIGN_TOP_LEFT, 6, 0);
     toast_msg = ui_label(toast, "", F_SM, C_FG);
@@ -638,10 +653,13 @@ void ui_show_view(int v)
     for (int i = 0; i < V_COUNT; i++) {
         int on = (i == v);
         if (on) lv_obj_clear_flag(g_views[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(g_views[i], LV_OBJ_FLAG_HIDDEN);
+        if (VIEWS[i].shown && (i == v || i == cur_view)) VIEWS[i].shown(on);
+    }
+    for (int i = 0; i < RAIL_N; i++) {              /* a view opened from a HOME tile lights no rail button: HOME is the way back */
+        int on = (RAIL[i].view == v);
         if (on) lv_obj_add_state(rail_btn[i], LV_STATE_CHECKED); else lv_obj_clear_state(rail_btn[i], LV_STATE_CHECKED);
         ui_text_color(lv_obj_get_child(rail_btn[i], 0), on ? C_INK : C_FG2);
-        ui_text_color(lv_obj_get_child(rail_btn[i], 1), on ? C_INK : C_MUTED);
-        if (VIEWS[i].shown && (i == v || i == cur_view)) VIEWS[i].shown(on);
+        ui_text_color(lv_obj_get_child(rail_btn[i], 1), on ? C_INK : C_FG2);
     }
     cur_view = v;
     ui_set_cam_pause_for_view();

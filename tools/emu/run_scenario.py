@@ -141,9 +141,10 @@ try:
     res['idle_deck_node'] = measure(32, 'idle on DECK, one hub node connected')
     # touch path (injected taps through the touch thread and LVGL's pointer): rail buttons, each after the pointer timer has paused
     taps = []
-    for name, idx in (('RADAR', 3), ('DECK', 0), ('SYSTEM', 8), ('DECK', 0)):
+    # the rail has five buttons sharing its height (1.3.0): HOME 58..184, MAP ..316, MIRROR, CAMS, RADAR ..714 with the top bar shown
+    for name, y in (('RADAR', 651), ('DECK', 100), ('GPS', 253), ('DECK', 100)):
         time.sleep(1.2)
-        mark = len(log()); t0 = time.time(); hub.tap(76, 93 + 74 * idx)
+        mark = len(log()); t0 = time.time(); hub.tap(76, y)
         ok = wait_log('ui: view -> ' + name, 6, mark); taps.append((name, ok, round(time.time() - t0, 2)))
     res['taps'] = taps
     res['alive'] = p.poll() is None

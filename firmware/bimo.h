@@ -13,7 +13,7 @@
 #include "lvgl/lvgl.h"
 #include "camera.h"
 
-#define BIMO_VERSION      "1.2.0"
+#define BIMO_VERSION      "1.3.0"
 #define BIMO_NAME         "BIMO-DISPLAY"
 
 /* logical UI geometry (landscape) */
@@ -54,6 +54,7 @@
 #define F_LG   (&lv_font_montserrat_20)
 #define F_XL   (&lv_font_montserrat_28)
 #define F_XXL  (&lv_font_montserrat_40)
+#define F_HUGE (&lv_font_montserrat_48)   /* the speed on HOME, the rail and tile icons */
 
 /* ---------- common widget helpers (ui.c) ---------- */
 lv_obj_t *ui_panel(lv_obj_t *parent, int w, int h);           /* bordered card */
@@ -71,6 +72,7 @@ void      ui_set_pill(lv_obj_t *pill, const char *txt, lv_color_t col);
 void      ui_toast(const char *title, const char *msg, lv_color_t col);
 void      ui_mark_dirty(void);                                /* request a frame */
 void      ui_show_view(int idx);
+void      ui_tap_done(void);                                  /* end of a touch-down action: ignore the rest of this touch, optional tick */
 int       ui_current_view(void);
 void      ui_build(void);
 void      ui_set_cam_pause_for_view(void);
@@ -109,6 +111,8 @@ typedef struct {
     int   volume;           /* 0..100 master output volume */
     char  update_key[48];   /* shared secret for wireless updates on PORT_UPDATE (empty = updates disabled) */
     int   cam_standby;      /* 1 (default) = a camera nobody looks at is closed (sensor off); 0 = it keeps streaming without conversion, as before 1.2.0 (fallback if the driver dislikes being reopened) */
+    int   ui_click;         /* 1 = a short tick from the speaker when a rail button or HOME tile is selected (default off) */
+    char  nav_recent[4][64];/* the last destinations sent to the deck's navigation, newest first: one-tap GO TO buttons on HOME */
     int   gps_full;         /* GPS view MAP mode: 1 = the map fills the whole screen (rail + top bar hidden), 0 = beside the readout */
     cam_params_t cam[2];    /* 0 front, 1 rear */
 } bimo_cfg_t;

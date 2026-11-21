@@ -15,7 +15,7 @@
 #define RAIL_W    152
 #define CONTENT_X (RAIL_W + 8)
 #define CONTENT_Y (TOP_H + 8)
-#define CONTENT_W (UI_W - CONTENT_X - 16)   /* 1464 */
+#define CONTENT_W (UI_W - CONTENT_X - 16)   /* 1424 */
 #define CONTENT_H (UI_H - CONTENT_Y - 12)   /* 648 */
 
 /* camera engines (owned by main.c) */
@@ -43,13 +43,16 @@ typedef struct {
 
 extern lv_obj_t *g_views[V_COUNT];
 
-void view_deck_build(lv_obj_t *c);     void view_deck_tick(void);   void view_deck_slow(void);
+void view_deck_build(lv_obj_t *c);     void view_deck_tick(void);   void view_deck_slow(void);   void view_deck_shown(int v);
 void view_mirror_build(lv_obj_t *c);   void view_mirror_tick(void); void view_mirror_frame(void); void view_mirror_shown(int v);
 void view_mirror_slow(void);           /* phone mirror takeover, from the shell's slow tick */
 void view_cams_build(lv_obj_t *c);     void view_cams_tick(void);   void view_cams_shown(int v);
 void view_radar_build(lv_obj_t *c);    void view_radar_tick(void);  void view_radar_slow(void);
 void view_gps_canvas(int *w, int *h);
 void view_gps_build(lv_obj_t *c);      void view_gps_tick(void);    void view_gps_frame(void);    void view_gps_slow(void);   void view_gps_shown(int v);
+int  view_gps_go(const char *place);   /* send a destination to the deck's navigation and remember it; 0 = sent */
+void view_gps_stop(void);              /* stop the route */
+void view_gps_search(void);            /* GPS view shown: open the destination box with the keyboard */
 int  gps_speed_mph(void);              /* view_gps.c: live speed from the chosen source, -1 when no fix */
 void view_hub_build_bimo(lv_obj_t *c); void view_hub_build_deck(lv_obj_t *c); void view_hub_build_studio(lv_obj_t *c);
 void view_hub_tick(void);

@@ -389,6 +389,47 @@ To rerun the emulator scenario (WSL distro with `qemu-arm-static`, as an unprivi
 `python tools/emu/make_frames.py <frames dir>` (needs Pillow), then in WSL
 `python3 tools/emu/run_scenario.py firmware/bimo new <frames dir> <out dir>`.
 
+## 8n. 1.3.0: a home screen and a rail for driving (2026-11-21, built, NOT yet run on the display)
+
+Asked for: a dashboard and a way of selecting things that are comfortable for someone who drives a lot and mostly wants the
+map. Checked the same way as 8m (the ARM binary under qemu, `tools/emu/drive_ui.py` taps every new target and dumps the
+screens); how it feels under a real finger is still to be judged on the panel.
+
+- **Rail** (`ui.c`): five buttons instead of nine, HOME / MAP / MIRROR / CAMS / RADAR, sharing the rail's height (about
+  126 px each, 137 in the full-screen map; they were 70). BIMO, DECK PC, STUDIO and SYSTEM open from the HOME tiles and
+  light no rail button; HOME is the way back. `RAIL[]` in `ui.c` is the list.
+- **Selection on touch-down**: rail buttons and HOME tiles act when the finger lands (`LV_EVENT_PRESSED`), not when it
+  lifts. This panel only reports a release by a 90 ms timeout and a finger on a moving dash does not lift cleanly.
+  `ui_tap_done()` then tells LVGL to ignore the rest of that touch, so it cannot land on whatever the new view put under
+  the finger. Buttons inside the views (GO, STOP, END...) still act on release. Optional tick from the speaker on a
+  selection: SYSTEM > DISPLAY & BEHAVIOUR switch, or `--set ui_click=1` (off by default: not heard on the car's AUX yet).
+- **HOME** (`view_deck.c`, still view index `V_DECK`, log name DECK):
+  - NAVIGATE tile, 680x316: speed (red over the limit) and limit, the distance to the next turn in the largest type, the
+    turn, destination / remaining / ETA. A touch opens the map.
+  - GO TO: the last three destinations sent from the display (cfg `nav_recent0..3`, newest first, saved by
+    `view_gps_go()`), one touch each: `cmd nav_go` to the deck, then the map. The fourth button is NEW DESTINATION (the
+    map with the keyboard up, `view_gps_search()`) or, while a route runs, STOP ROUTE.
+  - A 174x318 tile per other view with its state in a few lines (mirror source and fps, cameras standby, radar armed /
+    ALERT, the nodes' first telemetry, SoC temperature and address).
+  - STATUS tile: the former dashboard (links, nodes, events, camera boxes, meters), unchanged, as a second page.
+    Selecting HOME always returns to the drive page.
+- **Full-screen map column** (`view_gps.c`): GO / STOP 62 px tall (were 44), MUTE / VOL - / VOL + / mode 64 px (were 42),
+  the close button 72x60 (was 44x36); "ahead" rows cut from six to four to make the room. The WHERE TO? box lifts fully
+  clear of the keyboard.
+- A toast no longer swallows a touch meant for what is under it.
+- One more font size in the LVGL build (Montserrat 48, `F_HUGE`: speed, rail and tile icons); the binary grew by 100 KB.
+- `CONTENT_W` is 1424, not the 1464 its comment claimed.
+
+**Android Auto on the display itself** (asked 2026-11-21): not attempted. What it would take: the head-unit side of the
+Android Auto protocol (framed channels of protobuf messages inside TLS, the phone only accepts a head-unit certificate
+from Google's chain: the open-source head units use one that circulates, there is no sanctioned way to get one for a
+home-built unit), a transport the phone accepts (USB with the display as host, which this board's port is not set up for:
+it is the adb / NCM gadget; or wireless, which bootstraps over Bluetooth that this firmware does not use; or the phone's
+developer "head unit server" over Wi-Fi), H.264 at 30 fps (the decoder helper can do that part), audio and touch back.
+The firmware has no TLS or protobuf code, and none of it can be exercised without the phone and the display on the bench.
+The route already built does the same job without Google's handshake: DeckD's "BIMO display" tool mirrors the phone as
+H.264 with touch back, media audio and GPS, and the display takes it full screen like a head unit (8c, commit b3bb9ff).
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send

@@ -279,6 +279,7 @@ static void *client_thread(void *a)
         else if (!strcmp(key2, "gps_full")) g_cfg.gps_full = atoi(val);
         else if (!strcmp(key2, "brightness")) { g_cfg.brightness = atoi(val); set_brightness(g_cfg.brightness); }
         else if (!strcmp(key2, "radar_tone")) g_cfg.radar_tone = atoi(val);
+        else if (!strcmp(key2, "ui_click")) g_cfg.ui_click = atoi(val) ? 1 : 0;
         else if (!strcmp(key2, "cam_standby")) { g_cfg.cam_standby = atoi(val) ? 1 : 0; ui_set_cam_pause_for_view(); }
         else if (!strcmp(key2, "vdec")) g_cfg.vdec = atoi(val);
         else if (!strcmp(key2, "vdec_copy")) g_cfg.vdec_copy = atoi(val);
@@ -289,7 +290,7 @@ static void *client_thread(void *a)
             cam_params_default(&g_cfg.cam[0]); cam_params_default(&g_cfg.cam[1]);
             cam_set_params(g_front, &g_cfg.cam[0]); cam_set_params(g_rear, &g_cfg.cam[1]);
         }
-        else { reply(fd, "ERR settable: hostname audio_out volume gps_full brightness radar_tone cam_standby vdec vdec_fmt vdec_import vdec_settle vdec_copy cam_reset"); goto done; }
+        else { reply(fd, "ERR settable: hostname audio_out volume gps_full brightness radar_tone cam_standby ui_click vdec vdec_fmt vdec_import vdec_settle vdec_copy cam_reset"); goto done; }
         cfg_save(); blog("update: set %s=%s", key2, val); reply(fd, "DONE %s=%s", key2, val); goto done;
     }
     if (!strcmp(cmd, "dmesg")) {               /* the kernel log ring (read-only) */

@@ -13,10 +13,13 @@ replaces the stock `sdvcam` app via `/etc/tc_hook` on the writable overlay.
  cyberdeck ── USB-C NCM 192.168.7.1 (Linux hosts; adb stays alongside)
 ```
 
-## Views (left rail)
+## Views
+Since 1.3.0 the left rail has five large buttons (HOME, MAP, MIRROR, CAMS, RADAR); BIMO, DECK PC, STUDIO and SYSTEM open
+from the HOME tiles. Rail buttons and HOME tiles act on touch-down. See HANDOFF 8n.
+
 | View | What it does |
 |---|---|
-| DECK | home: links (wifi/usb/mirror), connected nodes, events, live front camera, rear thumbnail, BIMO quick telemetry, system meters, radar status, quick actions |
+| HOME (index `V_DECK`) | drive page: a NAVIGATE tile (next turn, speed, limit), four GO TO buttons (the last three destinations + NEW DESTINATION / STOP ROUTE) and a tile per other view with its state. The STATUS tile opens the former dashboard: links (wifi/usb/mirror), connected nodes, events, camera boxes, BIMO quick telemetry, system meters, radar status, quick actions |
 | MIRROR | screen mirror: source tabs, FIT/FILL, touch forwarding, Android keys (back/home/recents/volume), fullscreen, red END button (sends BYE to the source and closes the session; clients exit instead of reconnecting), live stats; empty state shows the address + how to connect |
 | GPS | position from any node publishing `gps` (cyberdeck receivers via deck_agent.py: deck-hub u-blox, cyberbuff road-scout, phone-via-deck; or the phone directly via DeckD): speed, heading/compass, lat/lon, altitude, fix/sats/HDOP, UTC, trip meter, AUTO/DECK/PHONE source choice, 1 Hz CSV log to the SD card. MAP mode: the deck's own rendered map (deck_map.py on the Pi streams 960x640 JPEG frames as a 'map' role mirror source - tiles, route, destination, deck marker), directions banner, NAVIGATE TO (keyboard) + STOP driving the Pi's nav. DETAILS mode: compass + directions + sources |
 | CAMS | front (gc2083 MIPI) / rear (tp9950 AV) large view, thumbnails, luma/motion/signal readouts, 3×3 grid, rear auto-takeover toggle, fullscreen |
