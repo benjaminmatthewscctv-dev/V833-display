@@ -45,10 +45,15 @@ int  cam_motion(cam_t *c);
 int  cam_signal(cam_t *c);   /* 1 if analog input reports signal lock (tp9950) */
 int  cam_live(cam_t *c);     /* 1 if a frame arrived in the last ~1s */
 uint32_t cam_seq(cam_t *c);
-/* Pause/resume NV12->RGB conversion. Capture keeps streaming (so the senso
- * stays warm) but no CPU is spent converting while a pane is hidden. */
-void cam_set_enabled(cam_t *c, int on);
-int  cam_enabled(cam_t *c);
+/* What the camera is doing. A camera is created in standby and costs nothing there.
+ *   CAM_OFF    standby: the device is closed (no capture interrupts, no conversion; the driver powers the sensor down)
+ *   CAM_WATCH  streaming, but only a sparse luma probe 4 times a second: enough for cam_live / cam_signal / cam_luma_ok
+ *              (the rear auto-takeover's signal test), no picture
+ *   CAM_LIVE   streaming + conversion: cam_frame delivers pictures
+ * Leaving standby takes as long as the sensor needs to start (a fraction of a second). */
+enum { CAM_OFF = 0, CAM_WATCH = 1, CAM_LIVE = 2 };
+void cam_set_mode(cam_t *c, int mode);
+int  cam_mode(cam_t *c);
 void cam_request_dump(cam_t *c);   /* debug: next raw V4L2 frame -> /tmp/cam<N>.raw */
 
 #endif

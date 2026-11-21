@@ -13,7 +13,7 @@
 #include "lvgl/lvgl.h"
 #include "camera.h"
 
-#define BIMO_VERSION      "1.1.0"
+#define BIMO_VERSION      "1.2.0"
 #define BIMO_NAME         "BIMO-DISPLAY"
 
 /* logical UI geometry (landscape) */
@@ -108,6 +108,7 @@ typedef struct {
     int   audio_out;        /* stream/tone output: 0 = speaker + car line-out, 1 = speaker only, 2 = line-out only */
     int   volume;           /* 0..100 master output volume */
     char  update_key[48];   /* shared secret for wireless updates on PORT_UPDATE (empty = updates disabled) */
+    int   cam_standby;      /* 1 (default) = a camera nobody looks at is closed (sensor off); 0 = it keeps streaming without conversion, as before 1.2.0 (fallback if the driver dislikes being reopened) */
     int   gps_full;         /* GPS view MAP mode: 1 = the map fills the whole screen (rail + top bar hidden), 0 = beside the readout */
     cam_params_t cam[2];    /* 0 front, 1 rear */
 } bimo_cfg_t;
@@ -126,6 +127,7 @@ uint32_t blog_gen(void);
 
 /* ---------- misc ---------- */
 uint32_t tick_ms(void);
+void     ui_wake(void);                    /* main.c: wake the UI loop now (any thread): a frame, a touch or a state change is waiting */
 void     ui_screenshot_request(void);
 
 /* touch calibration (main.c provides raw access, ui.c runs the target screen) */

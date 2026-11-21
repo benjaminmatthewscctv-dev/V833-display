@@ -20,7 +20,9 @@ typedef struct {
 } sd_status_t;
 
 void sd_init(void);                 /* first mount attempt, log file open */
-void sd_poll(void);                 /* call ~1 Hz: handles insert / remove */
+/* sd_init starts the card thread: it polls insert / remove once a second, flushes the log, backs the config up, and
+ * writes the lines queued with sd_append. Nothing here blocks the caller on the card except sd_snapshot and sd_format. */
+int  sd_append(const char *path, const char *header, const char *line);   /* queue "line\n" for path (header first if the file is new); 0 = queued */
 void sd_status(sd_status_t *out);
 void sd_log_line(const char *line); /* appended to the boot's log file when mounted */
 /* write an XRGB8888 frame as a .bmp under /mnt/sd/bimo/snapshots; returns the

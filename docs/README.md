@@ -40,7 +40,7 @@ exercise the whole stack without wifi.
 ## Hardware facts used by the firmware
 - Display: disp2 layer on ION buffers, UI rendered landscape and rotated by the G2D engine (cmd 0x55) into the portrait panel. Brightness via disp2 ioctl 0x102 + sysfs backlight.
 - Touch: GT911 read directly on `/dev/i2c-3` (the in-kernel driver reports 0,0). Landscape config 1600×715.
-- Cameras: V4L2 multiplanar NV12; front converted at 800×450 ≤12 fps, rear 440×248. Conversion is paused for the front camera while MIRROR / node views are shown.
+- Cameras: V4L2 multiplanar NV12; front converted at 800×450 ≤20 fps, rear 440×248. Since 1.2.0 both cameras are in standby (device closed) unless the CAMS view is selected or a snapshot holds them on; the rear one stays in a cheap signal-watch mode while "rear auto-takeover" is on. See HANDOFF 8m.
 - Audio: mic = internal codec (`hw:0,0`, 16 or 48 kHz mono, boost + gain set on boot). Speaker = I2S card (`hw:1,0`, 16 kHz stereo) through an external amplifier enabled by the `spk_en` GPIO-LED; the codec line-out is not wired to it. Tone generator for alerts with software volume.
 - Wifi: AP6334 (`bcmdhd.ko`, firmware in `/etc/firmware/ap6334`). USB: configfs gadget, `ffs.adb` + `ncm.usb0`.
 - Settings: `/etc/bimo.conf` on the jffs2 overlay (backed up to the SD card when present).

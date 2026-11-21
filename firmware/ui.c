@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdarg.h>
 #include <time.h>
 
 sysinfo_t    g_sys;
@@ -40,6 +41,32 @@ static const view_def_t VIEWS[V_COUNT] = {
 /* flush_cb in main.c sets g_dirty = 1 once LVGL actually renders into g_rbuf;
  * setting it early before refr_timer runs would flip an un-rendered buffer. */
 void ui_mark_dirty(void) { (void)0; }
+
+/* Setters that do nothing when the value is already there. LVGL invalidates (and so redraws, and the whole screen is
+ * then rotated and flipped) on every lv_label_set_text / style set, changed or not; the views refresh their labels on
+ * timers and on every hub message, mostly with the text they already show. */
+void ui_text(lv_obj_t *label, const char *txt)
+{
+    const char *old = lv_label_get_text(label);
+    if (txt && old && old != txt && !strcmp(old, txt)) return;
+    lv_label_set_text(label, txt);
+}
+void ui_textf(lv_obj_t *label, const char *fmt, ...)
+{
+    char b[512];
+    va_list ap; va_start(ap, fmt); int n = vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    if (n < 0) return;
+    if (n >= (int)sizeof b) b[sizeof b - 1] = 0;
+    ui_text(label, b);
+}
+static int local_color_is(lv_obj_t *o, lv_style_prop_t prop, lv_color_t c)
+{
+    lv_style_value_t v;
+    return lv_obj_get_local_style_prop(o, prop, &v, 0) == LV_STYLE_RES_FOUND && lv_color_eq(v.color, c);
+}
+void ui_text_color(lv_obj_t *o, lv_color_t c)   { if (!local_color_is(o, LV_STYLE_TEXT_COLOR, c)) lv_obj_set_style_text_color(o, c, 0); }
+void ui_border_color(lv_obj_t *o, lv_color_t c) { if (!local_color_is(o, LV_STYLE_BORDER_COLOR, c)) lv_obj_set_style_border_color(o, c, 0); }
+void ui_bg_color(lv_obj_t *o, lv_color_t c)     { if (!local_color_is(o, LV_STYLE_BG_COLOR, c)) lv_obj_set_style_bg_color(o, c, 0); }
 
 static void plain(lv_obj_t *o)
 {
@@ -82,9 +109,9 @@ lv_obj_t *ui_flex_row(lv_obj_t *parent, int w, int h, int gap)
 lv_obj_t *ui_label(lv_obj_t *p, const char *txt, const lv_font_t *f, lv_color_t col)
 {
     lv_obj_t *l = lv_label_create(p);
-    lv_label_set_text(l, txt);
+    ui_text(l, txt);
     lv_obj_set_style_text_font(l, f, 0);
-    lv_obj_set_style_text_color(l, col, 0);
+    ui_text_color(l, col);
     return l;
 }
 lv_obj_t *ui_caption(lv_obj_t *p, const char *txt)
@@ -106,7 +133,7 @@ static void btn_style(lv_obj_t *b, lv_color_t accent)
     lv_obj_set_style_border_color(b, accent, LV_STATE_CHECKED);
     lv_obj_set_style_text_color(b, C_INK, LV_STATE_CHECKED);
     lv_obj_set_style_text_color(b, C_INK, LV_STATE_PRESSED);
-    lv_obj_set_style_text_color(b, C_FG, 0);
+    ui_text_color(b, C_FG);
     lv_obj_set_style_pad_all(b, 0, 0);
 }
 lv_obj_t *ui_button(lv_obj_t *p, const char *txt, int w, int h, lv_color_t accent)
@@ -115,7 +142,7 @@ lv_obj_t *ui_button(lv_obj_t *p, const char *txt, int w, int h, lv_color_t accen
     lv_obj_set_size(b, w, h);
     btn_style(b, accent);
     lv_obj_t *l = lv_label_create(b);
-    lv_label_set_text(l, txt);
+    ui_text(l, txt);
     lv_obj_set_style_text_font(l, F_SM, 0);
     lv_obj_set_style_text_letter_space(l, 1, 0);
     lv_obj_center(l);
@@ -143,10 +170,10 @@ lv_obj_t *ui_pill(lv_obj_t *p, const char *txt, lv_color_t col)
 }
 void ui_set_pill(lv_obj_t *pill, const char *txt, lv_color_t col)
 {
-    lv_label_set_text(pill, txt);
-    lv_obj_set_style_text_color(pill, col, 0);
-    lv_obj_set_style_border_color(pill, col, 0);
-    lv_obj_set_style_bg_color(pill, col, 0);
+    ui_text(pill, txt);
+    ui_text_color(pill, col);
+    ui_border_color(pill, col);
+    ui_bg_color(pill, col);
 }
 lv_obj_t *ui_meter(lv_obj_t *p, const char *name, lv_color_t col, lv_obj_t **bar, lv_obj_t **val)
 {
@@ -231,9 +258,9 @@ void cam_blit_fit(const uint32_t *src, int sw, int sh, uint32_t *dst, int dw, in
 /* ---------------- toast ---------------- */
 void ui_toast(const char *title, const char *msg, lv_color_t col)
 {
-    lv_label_set_text(toast_title, title);
-    lv_label_set_text(toast_msg, msg);
-    lv_obj_set_style_text_color(toast_title, col, 0);
+    ui_text(toast_title, title);
+    ui_text(toast_msg, msg);
+    ui_text_color(toast_title, col);
     lv_obj_set_style_border_color(toast, col, 0);
     lv_obj_clear_flag(toast, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(toast);
@@ -343,8 +370,8 @@ static void cal_place(int i)
     lv_obj_set_pos(cal_h, x - 30, y);
     lv_obj_set_pos(cal_v, x, y - 30);
     lv_obj_set_pos(cal_ring, x - 22, y - 22);
-    lv_label_set_text_fmt(cal_txt, "TOUCH CALIBRATION   %d / 5", i + 1);
-    lv_label_set_text(cal_sub, "tap the centre of the target, lift, wait for the next one");
+    ui_textf(cal_txt, "TOUCH CALIBRATION   %d / 5", i + 1);
+    ui_text(cal_sub, "tap the centre of the target, lift, wait for the next one");
     ui_mark_dirty();
 }
 /* solve [sxx sxy sx; sxy syy sy; sx sy n] * [a b c]^T = [sxl syl sl] by Cramer's rule */
@@ -369,7 +396,7 @@ static void cal_finish(void)
     }
     float tx[3], ty[3];
     if (solve3(m, rx, tx) < 0 || solve3(m, ry, ty) < 0) {
-        lv_label_set_text(cal_txt, "CALIBRATION FAILED (points too close) - unchanged");
+        ui_text(cal_txt, "CALIBRATION FAILED (points too close) - unchanged");
         blog("touchcal: singular fit");
     } else {
         memcpy(g_cfg.tcal, tx, sizeof tx); memcpy(g_cfg.tcal + 3, ty, sizeof ty);
@@ -382,9 +409,9 @@ static void cal_finish(void)
         }
         char b[120];
         snprintf(b, sizeof b, "SAVED   x = %.3f rx + %.3f ry + %.0f    y = %.3f rx + %.3f ry + %.0f", tx[0], tx[1], tx[2], ty[0], ty[1], ty[2]);
-        lv_label_set_text(cal_txt, b);
+        ui_text(cal_txt, b);
         snprintf(b, sizeof b, "worst residual %.1f px  -  closing", __builtin_sqrtf(worst));
-        lv_label_set_text(cal_sub, b);
+        ui_text(cal_sub, b);
         blog("touchcal: %s (worst %.1f px)", lv_label_get_text(cal_txt), __builtin_sqrtf(worst));
     }
     lv_obj_add_flag(cal_ring, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(cal_h, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(cal_v, LV_OBJ_FLAG_HIDDEN);
@@ -438,9 +465,13 @@ static void cal_tick(void)
 }
 
 /* ---------------- camera snapshot to SD ---------------- */
+/* A snapshot asked for while the camera is in standby (the hub's snap_front / snap_rear from another view): the camera is
+ * held on for a few seconds and the picture is taken once it has been running long enough to have settled. */
+static int snap_pending = -1; static uint32_t snap_t0 = 0;
 void ui_snapshot(int rear)
 {
     cam_t *c = rear ? g_rear : g_front;
+    if (cam_mode(c) != CAM_LIVE && snap_pending < 0) { snap_pending = rear; snap_t0 = tick_ms(); ui_cam_hold(6000); return; }
     uint32_t seq; uint32_t *f = cam_frame(c, &seq);
     int w, h; cam_size(c, &w, &h);
     char path[128];
@@ -499,10 +530,9 @@ static lv_obj_t *mk_chip(lv_obj_t *p, const char *icon)
 static void chip_set(lv_obj_t *chip, const char *txt, lv_color_t col)
 {
     lv_obj_t *ic = lv_obj_get_child(chip, 0), *tx = lv_obj_get_child(chip, 1);
-    const char *old = lv_label_get_text(tx);
-    if (!old || strcmp(old, txt) != 0) lv_label_set_text(tx, txt);
-    lv_obj_set_style_text_color(ic, col, 0);
-    lv_obj_set_style_border_color(chip, lv_color_mix(col, C_LINE, 90), 0);
+    ui_text(tx, txt);
+    ui_text_color(ic, col);
+    ui_border_color(chip, lv_color_mix(col, C_LINE, 90));
 }
 
 static void build_top(lv_obj_t *scr)
@@ -609,8 +639,8 @@ void ui_show_view(int v)
         int on = (i == v);
         if (on) lv_obj_clear_flag(g_views[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(g_views[i], LV_OBJ_FLAG_HIDDEN);
         if (on) lv_obj_add_state(rail_btn[i], LV_STATE_CHECKED); else lv_obj_clear_state(rail_btn[i], LV_STATE_CHECKED);
-        lv_obj_set_style_text_color(lv_obj_get_child(rail_btn[i], 0), on ? C_INK : C_FG2, 0);
-        lv_obj_set_style_text_color(lv_obj_get_child(rail_btn[i], 1), on ? C_INK : C_MUTED, 0);
+        ui_text_color(lv_obj_get_child(rail_btn[i], 0), on ? C_INK : C_FG2);
+        ui_text_color(lv_obj_get_child(rail_btn[i], 1), on ? C_INK : C_MUTED);
         if (VIEWS[i].shown && (i == v || i == cur_view)) VIEWS[i].shown(on);
     }
     cur_view = v;
@@ -620,12 +650,25 @@ void ui_show_view(int v)
     if (!lv_obj_has_flag(kb, LV_OBJ_FLAG_HIDDEN)) { lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN); lv_keyboard_set_textarea(kb, NULL); }
     ui_mark_dirty();
 }
-/* conversion only where it is seen: front cam is paused in MIRROR / hub views */
+/* The cameras are in standby (device closed) unless something needs them: the CAMS view is selected, or a hold is
+ * running (ui_cam_hold: a snapshot from another view; a recorder would hold them the same way). The one exception is
+ * the rear camera while "rear auto-takeover" is on: it must notice an AV signal appearing, so it stays in the cheap
+ * signal-watch mode (streaming, a luma probe 4 times a second, no conversion). Turn the takeover off and it is off too.
+ * cfg cam_standby=0 (bimo-update.py --set cam_standby=0) keeps an unused camera in that watch mode instead of closing it:
+ * the behaviour before 1.2.0 minus the conversion, should the capture driver not like being closed and reopened. */
+static uint32_t cam_hold_until = 0;
+void ui_cam_hold(int ms)
+{
+    cam_hold_until = tick_ms() + (uint32_t)ms; if (!cam_hold_until) cam_hold_until = 1;
+    ui_set_cam_pause_for_view();
+}
 void ui_set_cam_pause_for_view(void)
 {
-    int front_on = (cur_view == V_DECK || cur_view == V_CAMS);
-    cam_set_enabled(g_front, front_on);
-    cam_set_enabled(g_rear, g_cfg.rear_takeover || front_on);   /* rear: live where it is seen, or when auto-takeover must watch for a signal */
+    if (cam_hold_until && (int32_t)(cam_hold_until - tick_ms()) <= 0) cam_hold_until = 0;
+    int live = (cur_view == V_CAMS) || cam_hold_until;
+    int unused = g_cfg.cam_standby ? CAM_OFF : CAM_WATCH;
+    cam_set_mode(g_front, live ? CAM_LIVE : unused);
+    cam_set_mode(g_rear, live ? CAM_LIVE : g_cfg.rear_takeover ? CAM_WATCH : unused);
     mirror_set_enabled(cur_view == V_MIRROR || cur_view == V_GPS);   /* the GPS view decodes the deck's map stream */
 }
 void ui_fullscreen(int on)
@@ -671,14 +714,13 @@ int ui_canvas_update_fast(lv_obj_t *cv, void *buf, unsigned long long iommu, int
 }
 
 /* ---------------- timers ---------------- */
-/* video frames: checked every 8 ms so each decoded frame is shown on the next display refresh instead of on the 66 ms
- * view tick (that tick capped the map and the mirror at 15 fps and made them judder). The check is a sequence compare. */
-static void frame_tick(lv_timer_t *t)
+/* video frames: main.c calls this on every pass of its loop, and the loop is woken (ui_wake) the moment the decoder or a
+ * camera has a new frame, so a frame goes on screen as it arrives. It used to be a 4 ms LVGL timer, which kept the
+ * whole UI thread polling 250 times a second with nothing to show. The check is a sequence compare. */
+void ui_frame_poll(void)
 {
-    (void)t;
     if (cur_view == V_MIRROR) view_mirror_frame();
     else if (cur_view == V_GPS) view_gps_frame();
-    else if (cur_view == V_DECK) view_deck_tick();
     else if (cur_view == V_CAMS) view_cams_tick();
 }
 
@@ -700,6 +742,12 @@ static void fast_tick(lv_timer_t *t)
     }
     banner_update();
     cams_takeover_check();
+    if (cam_hold_until && (int32_t)(cam_hold_until - tick_ms()) <= 0) ui_set_cam_pause_for_view();   /* hold over: back to standby */
+    if (snap_pending >= 0) {
+        cam_t *sc = snap_pending ? g_rear : g_front; uint32_t age = tick_ms() - snap_t0;
+        if (age > 1200 && cam_has_signal(sc) && cam_frame(sc, NULL)) { int r = snap_pending; snap_pending = -1; ui_snapshot(r); }
+        else if (age > 5000) { snap_pending = -1; ui_toast("SNAPSHOT", "the camera gave no picture", C_WARN); }
+    }
     char vn[16];
     if (hub_pop_view(vn, sizeof vn)) {
         if (!strcmp(vn, "calibrate")) ui_calibrate_start();
@@ -722,7 +770,6 @@ static void slow_tick(lv_timer_t *t)
     uint32_t st0 = tick_ms();
     sysmon_sample(&g_sys);
     net_status(&g_net);
-    sd_poll();
     for (int i = 0; i < V_COUNT; i++) if (VIEWS[i].slow && (i == cur_view || i == V_GPS || i == V_MIRROR)) {
         uint32_t a = tick_ms(); VIEWS[i].slow();
         if (tick_ms() - a > 30) blog("prof: slow %s took %u ms", VIEWS[i].name, tick_ms() - a);
@@ -730,9 +777,9 @@ static void slow_tick(lv_timer_t *t)
     if (tick_ms() - st0 > 60) blog("prof: slow_tick total %u ms", tick_ms() - st0);
 
     time_t now = time(NULL); struct tm *tm = localtime(&now);
-    lv_label_set_text_fmt(lbl_clock, "%02d:%02d", tm->tm_hour, tm->tm_min);
-    lv_label_set_text_fmt(lbl_temp, "%d\xC2\xB0", g_sys.temp_c);
-    lv_obj_set_style_text_color(lbl_temp, g_sys.temp_c >= 75 ? C_ALERT : g_sys.temp_c >= 70 ? C_WARN : C_MUTED, 0);
+    ui_textf(lbl_clock, "%02d:%02d", tm->tm_hour, tm->tm_min);
+    ui_textf(lbl_temp, "%d\xC2\xB0", g_sys.temp_c);
+    ui_text_color(lbl_temp, g_sys.temp_c >= 75 ? C_ALERT : g_sys.temp_c >= 70 ? C_WARN : C_MUTED);
     {   /* thermal warning: SoC passive trip is 80 C; warn at 75, re-arm below 70 */
         static int warned = 0;
         if (g_sys.temp_c >= 75 && !warned) {
@@ -792,7 +839,6 @@ void ui_build(void)
     build_keyboard(scr);
 
     lv_timer_create(fast_tick, 33, NULL);
-    lv_timer_create(frame_tick, 4, NULL);
     lv_timer_create(slow_tick, 1000, NULL);
     slow_tick(NULL);
     ui_show_view(V_DECK);

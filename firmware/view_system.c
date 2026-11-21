@@ -67,7 +67,7 @@ static void vol_cb(lv_event_t *e) { (void)e; audio_set_volume((int)lv_slider_get
 static void sw_cb(lv_event_t *e)
 {
     lv_obj_t *o = lv_event_get_target(e); int on = lv_obj_has_state(o, LV_STATE_CHECKED);
-    if (o == sw_take) g_cfg.rear_takeover = on;
+    if (o == sw_take) { g_cfg.rear_takeover = on; ui_set_cam_pause_for_view(); }
     else if (o == sw_touch) g_cfg.mirror_touch = on;
     else if (o == sw_tone) g_cfg.radar_tone = on;
     else if (o == sw_fill) { g_cfg.mirror_fit = on; mirror_set_fill(on); }
@@ -116,7 +116,7 @@ static lv_obj_t *ta(lv_obj_t *p, const char *label, const char *val, int pw)
     lv_textarea_set_text(t, val);
     lv_textarea_set_password_mode(t, pw);
     lv_obj_set_style_bg_color(t, C_BG2, 0); lv_obj_set_style_border_color(t, C_LINE2, 0);
-    lv_obj_set_style_text_color(t, C_FG, 0); lv_obj_set_style_radius(t, 4, 0);
+    ui_text_color(t, C_FG); lv_obj_set_style_radius(t, 4, 0);
     lv_obj_set_style_pad_all(t, 8, 0);
     ui_keyboard_attach(t);
     return t;
@@ -153,7 +153,7 @@ static void cam_sl_cb(lv_event_t *e)
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     int v = (int)lv_slider_get_value(o);
     *cam_field(&g_cfg.cam[cp->idx], i) = v;
-    lv_label_set_text_fmt(cp->val[i], "%d", v);
+    ui_textf(cp->val[i], "%d", v);
     cam_apply(cp->idx);
     if (lv_event_get_code(e) == LV_EVENT_RELEASED) cfg_save();
 }
@@ -166,7 +166,7 @@ static void cam_sw_cb(lv_event_t *e)
         if (!on) {   /* going manual: start from the gains auto had settled on */
             int r, g, b; cam_get_auto_gains(cp->idx ? g_rear : g_front, &r, &g, &b);
             p->gain_r = r; p->gain_g = g; p->gain_b = b;
-            for (int i = 0; i < 3; i++) { lv_slider_set_value(cp->sl[i], *cam_field(p, i), LV_ANIM_OFF); lv_label_set_text_fmt(cp->val[i], "%d", *cam_field(p, i)); }
+            for (int i = 0; i < 3; i++) { lv_slider_set_value(cp->sl[i], *cam_field(p, i), LV_ANIM_OFF); ui_textf(cp->val[i], "%d", *cam_field(p, i)); }
         }
         p->wb_auto = on;
     } else if (o == cp->sw_fh) p->flip_h = on;
@@ -179,7 +179,7 @@ static void cam_reset_cb(lv_event_t *e)
     cam_params_default(&g_cfg.cam[cp->idx]);
     cam_params_t *p = &g_cfg.cam[cp->idx];
     lv_obj_add_state(cp->sw_auto, LV_STATE_CHECKED); lv_obj_clear_state(cp->sw_fh, LV_STATE_CHECKED); lv_obj_clear_state(cp->sw_fv, LV_STATE_CHECKED);
-    for (int i = 0; i < 6; i++) { lv_slider_set_value(cp->sl[i], *cam_field(p, i), LV_ANIM_OFF); lv_label_set_text_fmt(cp->val[i], "%d", *cam_field(p, i)); }
+    for (int i = 0; i < 6; i++) { lv_slider_set_value(cp->sl[i], *cam_field(p, i), LV_ANIM_OFF); ui_textf(cp->val[i], "%d", *cam_field(p, i)); }
     cam_apply(cp->idx); cfg_save();
 }
 static lv_obj_t *cam_switch(lv_obj_t *parent, const char *label, int on, campanel_t *cp)
@@ -219,7 +219,7 @@ static void build_cam_page(lv_obj_t *p)
             lv_obj_t *lr = ui_flex_row(row, 690, 18, 8);
             ui_caption(lr, CAM_SL_NAMES[i]);
             cp->val[i] = ui_label(lr, "", F_XS, C_FG2);
-            lv_label_set_text_fmt(cp->val[i], "%d", *cam_field(prm, i));
+            ui_textf(cp->val[i], "%d", *cam_field(prm, i));
             lv_obj_t *sl = lv_slider_create(row);
             lv_obj_set_size(sl, 660, 10);
             lv_slider_set_range(sl, CAM_SL_MIN[i], CAM_SL_MAX[i]);
@@ -330,8 +330,8 @@ void view_system_build(lv_obj_t *c)
     p = pages[3];
     lv_obj_t *a1 = ui_flex_col(p, 420, CONTENT_H - 80, 4); lv_obj_set_pos(a1, 0, 0);
     ui_caption(a1, "BIMO COMMAND OS");
-    ui_kv(a1, "VERSION", &kv_ver); lv_label_set_text(kv_ver, BIMO_VERSION);
-    ui_kv(a1, "BUILD", &kv_build); lv_label_set_text(kv_build, __DATE__ " " __TIME__);
+    ui_kv(a1, "VERSION", &kv_ver); ui_text(kv_ver, BIMO_VERSION);
+    ui_kv(a1, "BUILD", &kv_build); ui_text(kv_build, __DATE__ " " __TIME__);
     ui_kv(a1, "UPTIME", &kv_up);
     ui_kv(a1, "MEMORY", &kv_mem);
     ui_kv(a1, "CPU", &kv_cpu);
@@ -369,29 +369,29 @@ void view_system_slow(void)
     int m = !strcmp(g_cfg.wifi_mode, "ap") ? 0 : !strcmp(g_cfg.wifi_mode, "sta") ? 1 : 2;
     static int inited = 0;
     if (!inited) { inited = 1; for (int i = 0; i < 3; i++) { if (i == m) lv_obj_add_state(mode_btn[i], LV_STATE_CHECKED); } if (g_cfg.usb_tether) lv_obj_add_state(sw_usb, LV_STATE_CHECKED); }
-    lv_label_set_text(lbl_net_phase, g_net.phase);
+    ui_text(lbl_net_phase, g_net.phase);
     for (int i = 0; i < 2; i++) { int r, g, b; cam_get_auto_gains(i ? g_rear : g_front, &r, &g, &b);
-        lv_label_set_text_fmt(cpan[i].lbl_auto, g_cfg.cam[i].wb_auto ? "auto gains  R %d  G %d  B %d" : "manual", r, g, b); }
-    lv_label_set_text(kv_ip, g_net.wifi_ip[0] ? g_net.wifi_ip : "-");
-    lv_label_set_text(kv_mac, g_net.wifi_mac[0] ? g_net.wifi_mac : "-");
-    if (g_net.sta_connected) lv_label_set_text_fmt(kv_bssid, "%s  %d MHz  %d dBm", g_net.wifi_bssid, g_net.wifi_freq, g_net.wifi_rssi); else lv_label_set_text(kv_bssid, g_cfg.sta_bssid[0] ? g_cfg.sta_bssid : "-");
-    lv_label_set_text_fmt(kv_usb, "%s%s", g_net.usb_ip[0] ? g_net.usb_ip : "-", g_net.usb_link ? "  (host attached)" : "");
+        ui_textf(cpan[i].lbl_auto, g_cfg.cam[i].wb_auto ? "auto gains  R %d  G %d  B %d" : "manual", r, g, b); }
+    ui_text(kv_ip, g_net.wifi_ip[0] ? g_net.wifi_ip : "-");
+    ui_text(kv_mac, g_net.wifi_mac[0] ? g_net.wifi_mac : "-");
+    if (g_net.sta_connected) ui_textf(kv_bssid, "%s  %d MHz  %d dBm", g_net.wifi_bssid, g_net.wifi_freq, g_net.wifi_rssi); else ui_text(kv_bssid, g_cfg.sta_bssid[0] ? g_cfg.sta_bssid : "-");
+    ui_textf(kv_usb, "%s%s", g_net.usb_ip[0] ? g_net.usb_ip : "-", g_net.usb_link ? "  (host attached)" : "");
     char b[48];
-    lv_label_set_text(kv_up, fmt_uptime(g_sys.uptime_s, b, sizeof b));
-    lv_label_set_text_fmt(kv_mem, "%d / %d MB", g_sys.mem_used_mb, g_sys.mem_total_mb);
-    lv_label_set_text_fmt(kv_cpu, "%d%%  ·  %d\xC2\xB0" "C", g_sys.cpu_pct, g_sys.temp_c);
+    ui_text(kv_up, fmt_uptime(g_sys.uptime_s, b, sizeof b));
+    ui_textf(kv_mem, "%d / %d MB", g_sys.mem_used_mb, g_sys.mem_total_mb);
+    ui_textf(kv_cpu, "%d%%  ·  %d\xC2\xB0" "C", g_sys.cpu_pct, g_sys.temp_c);
     lv_chart_set_next_value(chart, ser_cpu, g_sys.cpu_pct);
     if (fmt_result[0]) { ui_toast("SD CARD", fmt_result + (fmt_result[0] == '!' ? 2 : 0), fmt_result[0] == '!' ? C_ALERT : C_OK); fmt_result[0] = 0; }
     { sd_status_t sd; sd_status(&sd);
-      if (sd.mounted) lv_label_set_text_fmt(kv_sd, "%s  %u MB free / %u MB  ·  %u snapshots", sd.fstype, sd.free_mb, sd.total_mb, sd.snapshots);
-      else lv_label_set_text(kv_sd, sd.present ? sd.last_error : "none"); }
+      if (sd.mounted) ui_textf(kv_sd, "%s  %u MB free / %u MB  ·  %u snapshots", sd.fstype, sd.free_mb, sd.total_mb, sd.snapshots);
+      else ui_text(kv_sd, sd.present ? sd.last_error : "none"); }
     { int tp, tx, ty, td; touch_stats(&tp, &tx, &ty, &td);
-      lv_label_set_text_fmt(kv_touch, "%d presses  ·  last %d,%d%s", tp, tx, ty, td ? "  (down)" : "");
-      lv_obj_set_style_text_color(kv_touch, tp ? C_OK : C_WARN, 0); }
+      ui_textf(kv_touch, "%d presses  ·  last %d,%d%s", tp, tx, ty, td ? "  (down)" : "");
+      ui_text_color(kv_touch, tp ? C_OK : C_WARN); }
     if (blog_gen() != log_seen && cur_tab == 3) {
         log_seen = blog_gen();
         static char buf[24 * 170]; int o = 0; int n = blog_count(); if (n > 24) n = 24;
         for (int i = 0; i < n && o < (int)sizeof buf - 170; i++) o += snprintf(buf + o, sizeof buf - (size_t)o, "%s\n", blog_line(i));
-        lv_label_set_text(log_lbl, buf);
+        ui_text(log_lbl, buf);
     }
 }

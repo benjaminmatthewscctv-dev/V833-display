@@ -330,6 +330,65 @@ Benjamin's phone mirror showed blues as yellow; the globe's CYAN marker had alwa
 "colours are faithful" check compared channel means, which a swap barely moves; compare per pixel against a Cb/Cr-swapped
 reference next time. The camera (AWB) path is separate and unaffected.
 
+## 8m. 1.2.0: idle and smoothness pass (2026-11-21, built, NOT yet run on the display)
+
+Goal: a smooth map / mirror and a cooler, quieter idle. Baseline = tag `pre-optimize-20261121` (the 2 Nov build, also kept as
+`firmware/bimo.preopt` + `bimo.dbg.preopt`); the work is on branch `optimize-smooth-idle`.
+
+- **The UI loop sleeps** (`main.c`). It used to wake every 2 ms and run a 4 ms LVGL timer looking for video frames: ~520 passes
+  a second with nothing to do. It now blocks in `poll()` on an eventfd until the next LVGL timer is due or `ui_wake()` is
+  called. The decoder (`mirror.c`), the cameras and the touch thread call `ui_wake()`, so a frame goes on screen the moment it
+  is decoded (`ui_frame_poll()` in `ui.c` replaces the timer). The `prof:` log line now also prints `wakes/s`.
+- **Touch**: LVGL's 16 ms pointer timer only runs while the panel is touched (and while a list is coasting); the touch thread
+  wakes it on a press edge. The GT911 is polled at 100 Hz in use and for 2 s after, 40 Hz otherwise (the controller holds its
+  report until read, the press edge is latched, so a tap between polls is not lost). An injected tap (hub `tap`) now ends when
+  its time is up instead of waiting for the release timeout.
+- **Cameras are in standby** (`camera.c` `cam_set_mode`, policy in `ui.c` `ui_set_cam_pause_for_view`). `CAM_OFF` closes the
+  device (no capture interrupts, no conversion; the driver powers the sensor down). They run (`CAM_LIVE`) only while the CAMS
+  view is selected or a hold is active (`ui_cam_hold(ms)`: a hub `snap_front` / `snap_rear` from another view starts the
+  camera, waits 1.2 s and takes the picture; a recorder would hold them the same way). DECK no longer shows live pictures: its
+  two boxes read STANDBY and a tap opens CAMS. Exception: while **rear auto-takeover** is on, the rear camera stays in
+  `CAM_WATCH` (streaming, a sparse luma probe 4 times a second, no conversion) so it can see an AV signal appear; when the
+  signal goes away the takeover now hands back the view it interrupted (the map), which returns the cameras to standby. Turn
+  REAR AUTO off and the rear camera is fully off too. Exposure is remembered across standby.
+  Fallback: `bimo-update.py --set cam_standby=0` keeps unused cameras streaming without conversion (never closed), should
+  the vin driver not like being closed and reopened. `--cam` shows `mode=standby|watch|live`.
+- **Camera conversion** (`convert_nv12`): the per-pixel divisions and the luma multiply come from tables. Output is bit-identical
+  to the old code (320 frames of noise / ramps / colour casts / flips compared under qemu).
+- **Redraw only what changed**: `lv_label_set_text` and the style setters invalidate even when nothing changed, and every
+  invalidation costs a redraw plus a full-screen rotate and flip. The views now use `ui_text` / `ui_textf` / `ui_text_color` /
+  `ui_border_color` / `ui_bg_color` (`ui.c`), which skip unchanged values. `ui_textf` formats with libc, so `%f` is safe in
+  it (the old `lv_label_set_text_fmt` gotcha in section 2 does not apply to it). The map's side column was being rebuilt on
+  every GPS message.
+- **SD card off the UI thread** (`sdcard.c`): a card thread does the 1 Hz insert / remove poll, log flush and config backup,
+  and writes the GPS track log lines queued with `sd_append()`. Views read a published copy of the status and never wait on
+  the card.
+- **Audio mixer**: a connected but silent audio client no longer makes the mixer poll every 6 ms.
+- Boot log line `cpu: governor ... (available: ...)`: read it on the display before touching the governor.
+
+Measured with `tools/emu/run_scenario.py` (the real ARM binary under `qemu-arm-static` in WSL, no hardware: software JPEG,
+no cameras, no G2D; CPU % is the emulator's and only comparable old vs new, the wake counts are exact). The full-screen
+map dump is pixel-identical between the two builds; the other views differ only in the clock, live numbers and the STANDBY pills:
+
+| | old (2 Nov) | 1.2.0 |
+|---|---|---|
+| UI loop passes per second, idle | 523 | 33 |
+| process wake-ups per second, idle on DECK | 650 | ~95 |
+| CPU, idle on DECK (emulated) | 1.6 % | 0.4 % |
+| CPU, full-screen map with a still source (emulated) | 1.4 % | 0.4 % |
+| map stream, 340 frames sent at 10 fps: screen updates in the two 30 s windows around it | 492 | 492 |
+
+Not verified, needs the display: real temperatures and CPU, the camera driver's close / reopen (see `cam_standby`), the rear
+signal watch running without the front camera streaming, `poll()` on the capture nodes (falls back to blocking reads and
+logs it), frame pacing through the hardware decoder and G2D.
+Looked at and left alone: rotating only the dirty rows (the map and the mirror repaint most of the screen anyway, and the
+G2D job sleeps rather than burns CPU), LVGL's NEON blend code (`LV_USE_DRAW_SW_ASM`: needs eyes on the panel), and G2D
+for the camera pictures (they are only on screen in CAMS now).
+
+To rerun the emulator scenario (WSL distro with `qemu-arm-static`, as an unprivileged user; it only writes under /tmp):
+`python tools/emu/make_frames.py <frames dir>` (needs Pillow), then in WSL
+`python3 tools/emu/run_scenario.py firmware/bimo new <frames dir> <out dir>`.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send

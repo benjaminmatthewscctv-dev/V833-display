@@ -16,7 +16,7 @@ static uint32_t *buf_main, *buf_th[2];
 static uint32_t seq_main, seq_th[2];
 static int sel = 0;              /* 0 front, 1 rear */
 static int main_w = MAIN_W, main_h = MAIN_H;
-static int rear_was_sig = 0, auto_focus = 0; static uint32_t rear_t0 = 0;
+static int rear_was_sig = 0, auto_focus = 0, take_prev = -1; static uint32_t rear_t0 = 0;   /* take_prev: the view the takeover interrupted */
 static uint32_t fps_t0 = 0; static int fps_cnt = 0, fps_val = 0;
 
 static cam_t *cam_of(int i) { return i ? g_rear : g_front; }
@@ -25,14 +25,14 @@ static const char *name_of(int i) { return i ? "REAR  ·  TP9950 AV IN" : "FRONT
 static void select_cam(int i)
 {
     sel = i;
-    lv_label_set_text(lbl_title, name_of(i));
+    ui_text(lbl_title, name_of(i));
     for (int k = 0; k < 2; k++) lv_obj_set_style_border_color(th_box[k], k == i ? C_ACCENT : C_LINE, 0);
     seq_main = 0;
     ui_mark_dirty();
 }
 static void th_cb(lv_event_t *e) { select_cam((int)(intptr_t)lv_event_get_user_data(e)); }
 static void grid_cb(lv_event_t *e) { (void)e; int on = lv_obj_has_state(btn_grid, LV_STATE_CHECKED); for (int i = 0; i < 4; i++) { if (on) lv_obj_clear_flag(grid[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(grid[i], LV_OBJ_FLAG_HIDDEN); } ui_mark_dirty(); }
-static void take_cb(lv_event_t *e) { (void)e; g_cfg.rear_takeover = lv_obj_has_state(btn_take, LV_STATE_CHECKED); cfg_save(); }
+static void take_cb(lv_event_t *e) { (void)e; g_cfg.rear_takeover = lv_obj_has_state(btn_take, LV_STATE_CHECKED); cfg_save(); ui_set_cam_pause_for_view(); }
 static void place_grid(void)
 {
     static lv_point_precise_t pts[4][2];
@@ -175,12 +175,15 @@ void cams_takeover_check(void)
     if (rear_t0 == 0) rear_t0 = tick_ms();
     if (tick_ms() - rear_t0 < 6000) { rear_was_sig = rsig; return; }    /* boot grace */
     if (rsig && !rear_was_sig && !auto_focus) {
-        auto_focus = 1;
+        auto_focus = 1; take_prev = ui_current_view();
         ui_show_view(V_CAMS); select_cam(1); ui_fullscreen(1); layout(1);
         ui_toast("REAR CAMERA", "signal detected - showing rear view", C_WARN);
     } else if (!rsig && rear_was_sig && auto_focus) {
         auto_focus = 0;
         if (ui_is_fullscreen()) { ui_fullscreen(0); layout(0); }
+        /* the signal is gone: back to what was on screen (the map, usually), which also puts the cameras back in standby */
+        if (ui_current_view() == V_CAMS && take_prev >= 0 && take_prev != V_CAMS) ui_show_view(take_prev);
+        take_prev = -1;
     }
     rear_was_sig = rsig;
 }
@@ -194,10 +197,10 @@ void view_cams_tick(void)
     if (now - fps_t0 >= 1000) {
         fps_val = fps_cnt; fps_cnt = 0; fps_t0 = now;
         cam_t *cm = cam_of(sel); int sw, sh; cam_size(cm, &sw, &sh);
-        lv_label_set_text_fmt(kv_res, "%s -> %dx%d", sel ? "AV" : "1920x1080", sw, sh);
-        lv_label_set_text_fmt(kv_luma, "%d / 255", cam_luma(cm));
-        lv_label_set_text_fmt(kv_motion, "%d", cam_motion(cm));
-        lv_label_set_text(kv_sig, cam_has_signal(cm) ? "locked" : !cam_live(cm) ? "no frames" : !cam_signal(cm) ? "no input (decoder: NO SIGNAL)" : "locked, black picture");
-        lv_label_set_text_fmt(kv_fps, "%d", fps_val);
+        ui_textf(kv_res, "%s -> %dx%d", sel ? "AV" : "1920x1080", sw, sh);
+        ui_textf(kv_luma, "%d / 255", cam_luma(cm));
+        ui_textf(kv_motion, "%d", cam_motion(cm));
+        ui_text(kv_sig, cam_has_signal(cm) ? "locked" : !cam_live(cm) ? "no frames" : !cam_signal(cm) ? "no input (decoder: NO SIGNAL)" : "locked, black picture");
+        ui_textf(kv_fps, "%d", fps_val);
     }
 }

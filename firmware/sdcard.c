@@ -17,6 +17,11 @@
 #include <dirent.h>
 
 static sd_status_t st;
+/* st is owned by the card thread (and by sd_format under mx). The UI reads this published copy instead, so a view never
+ * waits on the card: mounting, flushing the log and the config backup can take a long time on a slow or worn card. */
+static sd_status_t st_pub; static pthread_mutex_t pub_mx = PTHREAD_MUTEX_INITIALIZER;
+static void publish(void) { pthread_mutex_lock(&pub_mx); st_pub = st; pthread_mutex_unlock(&pub_mx); }
+static pthread_cond_t ap_cv;             /* wakes the card thread; initialised in sd_init on the monotonic clock (no RTC here: the wall clock can jump) */
 static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 static FILE *logf = NULL;
 static int log_lines = 0;
@@ -111,12 +116,17 @@ static void open_log(void)
     }
 }
 
+static void *sd_thread(void *a);
 void sd_init(void)
 {
     memset(&st, 0, sizeof st);
     st.present = dev_present();
-    if (!st.present) { blog("sd: no card"); return; }
-    if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); do_backup_files(); }
+    if (!st.present) blog("sd: no card");
+    else if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); do_backup_files(); }
+    publish();
+    pthread_condattr_t ca; pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC); pthread_cond_init(&ap_cv, &ca);
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256 * 1024);
+    pthread_create(&th, &at, sd_thread, NULL); pthread_detach(th);
 }
 
 /* Erase the card and give it one FAT32 volume over the whole device (the stock dashcam's "superfloppy" layout), then mount
@@ -145,11 +155,13 @@ int sd_format(char *msg, int n)
     if (rc != 0) { snprintf(msg, n, "newfs_msdos failed (%d)", rc); blog("sd: %s", msg); pthread_mutex_unlock(&mx); return -1; }
     if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); do_backup_files(); snprintf(msg, n, "card formatted: %u MB free", st.free_mb); blog("sd: %s", msg); }
     else snprintf(msg, n, "formatted, but the new volume did not mount: re-insert the card");
+    publish();
     pthread_mutex_unlock(&mx);
     return st.mounted ? 0 : -1;
 }
 
-void sd_poll(void)
+/* once a second, on the card thread: insert / remove, log flush, config backup, free space */
+static void sd_poll(void)
 {
     pthread_mutex_lock(&mx);
     int present = dev_present();
@@ -166,10 +178,63 @@ void sd_poll(void)
         if (logf && log_lines) { fflush(logf); log_lines = 0; }
     }
     st.present = present;
+    publish();
     pthread_mutex_unlock(&mx);
 }
 
-void sd_status(sd_status_t *out) { pthread_mutex_lock(&mx); *out = st; pthread_mutex_unlock(&mx); }
+void sd_status(sd_status_t *out) { pthread_mutex_lock(&pub_mx); *out = st_pub; pthread_mutex_unlock(&pub_mx); }
+
+/* ---- queued appends (the GPS track log): the caller formats a line, the card thread writes it ---- */
+#define APQ 16
+static struct { char path[80], header[80], line[200]; } apq[APQ];
+static int ap_head = 0, ap_n = 0;
+static pthread_mutex_t ap_mx = PTHREAD_MUTEX_INITIALIZER;
+int sd_append(const char *path, const char *header, const char *line)
+{
+    pthread_mutex_lock(&pub_mx); int mounted = st_pub.mounted; pthread_mutex_unlock(&pub_mx);
+    if (!mounted) return -1;
+    pthread_mutex_lock(&ap_mx);
+    if (ap_n == APQ) { pthread_mutex_unlock(&ap_mx); return -1; }            /* the card is not keeping up: drop, never block */
+    int i = (ap_head + ap_n) % APQ;
+    snprintf(apq[i].path, sizeof apq[i].path, "%s", path);
+    snprintf(apq[i].header, sizeof apq[i].header, "%s", header ? header : "");
+    snprintf(apq[i].line, sizeof apq[i].line, "%s", line);
+    ap_n++;
+    pthread_cond_signal(&ap_cv);
+    pthread_mutex_unlock(&ap_mx);
+    return 0;
+}
+static void append_one(const char *path, const char *header, const char *line)
+{
+    char dir[80]; snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/'); if (slash) { *slash = 0; mkdir(SD_DIR, 0777); mkdir(dir, 0777); }
+    int fresh = !file_exists(path);
+    FILE *f = fopen(path, "a"); if (!f) return;
+    if (fresh && header[0]) { fputs(header, f); fputc('\n', f); }
+    fputs(line, f); fputc('\n', f);
+    fclose(f);
+}
+static void *sd_thread(void *a)
+{
+    (void)a;
+    uint32_t last_poll = tick_ms();
+    for (;;) {
+        char path[80], header[80], line[200]; int have = 0;
+        pthread_mutex_lock(&ap_mx);
+        if (!ap_n) {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_sec += 1;
+            pthread_cond_timedwait(&ap_cv, &ap_mx, &ts);
+        }
+        if (ap_n) {
+            memcpy(path, apq[ap_head].path, sizeof path); memcpy(header, apq[ap_head].header, sizeof header); memcpy(line, apq[ap_head].line, sizeof line);
+            ap_head = (ap_head + 1) % APQ; ap_n--; have = 1;
+        }
+        pthread_mutex_unlock(&ap_mx);
+        if (have) append_one(path, header, line);
+        if (tick_ms() - last_poll >= 1000) { last_poll = tick_ms(); sd_poll(); }
+    }
+    return NULL;
+}
 
 void sd_log_line(const char *line)
 {
@@ -199,6 +264,7 @@ const char *sd_snapshot(const uint32_t *xrgb, int w, int h, const char *tag, cha
         fwrite(row, 1, (size_t)stride, f);
     }
     free(row); fclose(f);
+    publish();
     blog("sd: snapshot %s (%dx%d)", out, w, h);
     return out;
 }

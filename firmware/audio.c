@@ -656,7 +656,7 @@ static void *mixer_thread(void *a)
     for (;;) {
         struct pollfd pfds[MAX_ACLI];
         int pmap[MAX_ACLI];
-        int np = 0, nconn = 0, any_write = 0;
+        int np = 0, nconn = 0, any_write = 0, buffered = 0;
         uint32_t now = tick_ms();
 
         pthread_mutex_lock(&smx);
@@ -671,6 +671,7 @@ static void *mixer_thread(void *a)
             int ww = c->pre ? (c->filled >= PREBUF48) : (c->filled >= PERIOD48);
             if (!ww && c->filled > 0 && now - c->last_rx > 100) ww = 1;
             if (ww) any_write = 1;
+            if (c->filled > 0) buffered = 1;
             pfds[np].fd = c->fd;
             pfds[np].events = POLLIN;
             pfds[np].revents = 0;
@@ -685,7 +686,9 @@ static void *mixer_thread(void *a)
         int tp = tone_pending();
         pthread_mutex_unlock(&qmx);
 
-        int wait_ms = (any_write || tp) ? 0 : (nconn > 0 || nsk > 0) ? 6 : 60;
+        /* 6 ms only while audio is buffered or the output is open; a connected but silent client (the phone with
+         * nothing playing) waits in poll() for data, with the same 60 ms tone latency as when nobody is connected */
+        int wait_ms = (any_write || tp) ? 0 : (buffered || nsk > 0) ? 6 : 60;
         if (np > 0) {
             int pr = poll(pfds, (nfds_t)np, wait_ms);
             if (pr > 0) {

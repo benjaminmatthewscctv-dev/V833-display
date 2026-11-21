@@ -223,8 +223,8 @@ void view_mirror_tick(void)
     if (hub_nav_gen() != seen_nav) {
         seen_nav = hub_nav_gen(); nav_t nv; hub_nav(&nv);
         if (nv.active) {
-            lv_label_set_text_fmt(nav_step, "%s  %s", nv.dist[0] ? nv.dist : "", nv.step[0] ? nv.step : "--");
-            lv_label_set_text_fmt(nav_sub, "to %s  ·  %s left  ·  ETA %s", nv.dest, nv.remaining, nv.eta);
+            ui_textf(nav_step, "%s  %s", nv.dist[0] ? nv.dist : "", nv.step[0] ? nv.step : "--");
+            ui_textf(nav_sub, "to %s  ·  %s left  ·  ETA %s", nv.dest, nv.remaining, nv.eta);
             lv_obj_clear_flag(navbar, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(navbar);
         } else lv_obj_add_flag(navbar, LV_OBJ_FLAG_HIDDEN);
         ui_mark_dirty();
@@ -238,7 +238,7 @@ void view_mirror_tick(void)
             if (i < n) {
                 lv_obj_clear_flag(tab_btn[i], LV_OBJ_FLAG_HIDDEN);
                 char b[48]; snprintf(b, sizeof b, "%s", s[i].name);
-                lv_label_set_text(lv_obj_get_child(tab_btn[i], 0), b);
+                ui_text(lv_obj_get_child(tab_btn[i], 0), b);
                 tab_id[i] = s[i].id;
                 lv_obj_remove_event_cb(tab_btn[i], tab_cb);
                 lv_obj_add_event_cb(tab_btn[i], tab_cb, LV_EVENT_CLICKED, (void *)(intptr_t)s[i].id);
@@ -250,7 +250,7 @@ void view_mirror_tick(void)
         if (act < 0) { lv_obj_clear_flag(empty, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(empty); lv_obj_add_flag(cv, LV_OBJ_FLAG_HIDDEN); }
         else { lv_obj_add_flag(empty, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(cv, LV_OBJ_FLAG_HIDDEN); }
         char ip[24]; net_primary_ip(ip, sizeof ip);
-        lv_label_set_text_fmt(empty_ip, "%s   :%d", ip, PORT_MIRROR);
+        ui_textf(empty_ip, "%s   :%d", ip, PORT_MIRROR);
         ui_mark_dirty();
     }
     view_mirror_frame();
@@ -272,7 +272,7 @@ void view_mirror_frame(void)
             last_stats = tick_ms();
             mirror_src_t s[6]; int n = mirror_sources(s, 6); int act = mirror_active();
             for (int i = 0; i < n; i++) if (s[i].id == act) {
-                lv_label_set_text_fmt(stats, "%s  ·  %dx%d  ·  %d.%d fps  ·  %d.%d Mbps  ·  decode %d ms  ·  %s",
+                ui_textf(stats, "%s  ·  %dx%d  ·  %d.%d fps  ·  %d.%d Mbps  ·  decode %d ms  ·  %s",
                     s[i].name, s[i].src_w, s[i].src_h, s[i].fps_x10 / 10, s[i].fps_x10 % 10,
                     s[i].kbps / 1000, (s[i].kbps / 100) % 10, s[i].dec_ms,
                     s[i].framed ? (s[i].touch ? "touch ok" : "framed") : "mjpeg");

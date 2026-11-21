@@ -6,7 +6,8 @@
  *     1600x720 UI -> portrait 720x1600 MIPI panel), software fallback
  *   - GT911 touch read directly over /dev/i2c-3 (kernel driver reports 0,0)
  *   - camera engines, audio, network, mirror and hub services
- *   - main loop: LVGL timers + frame flip when dirty
+ *   - main loop: LVGL timers + frame flip when dirty; it sleeps until the next LVGL timer is due or ui_wake() is
+ *     called (a decoded frame, a camera frame, a touch), instead of polling
  * The UI itself lives in ui.c + view_*.c.
  */
 #include <stdio.h>
@@ -24,6 +25,8 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/eventfd.h>
+#include <poll.h>
 #include <pthread.h>
 #include "ui_internal.h"
 #include "update.h"
@@ -32,7 +35,7 @@
 cam_t *g_front, *g_rear;
 volatile int g_dirty = 1;
 static volatile int g_dump = 0;
-static void on_sigusr1(int s) { (void)s; g_dump = 1; }
+static void on_sigusr1(int s) { (void)s; g_dump = 1; ui_wake(); }
 
 /* crash handler: raw return addresses to /tmp/bimo_crash.txt; resolve on the
  * host with  arm-none-linux-gnueabihf-addr2line -e firmware/bimo.dbg -f -i <addr> */
@@ -68,7 +71,35 @@ static void install_crash_handler(void)
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL); sigaction(SIGILL, &sa, NULL);
 }
-void ui_screenshot_request(void) { g_dump = 1; }
+void ui_screenshot_request(void) { g_dump = 1; ui_wake(); }
+
+/* ---------- UI loop wake-up ----------
+ * The loop blocks in poll() on this descriptor for as long as LVGL has nothing due. Producers (mirror decode, camera
+ * conversion, the touch thread) call ui_wake() when there is something to show or read; it is safe from any thread and
+ * from a signal handler. An eventfd, or a pipe on a kernel without one. */
+static int g_wake_r = -1, g_wake_w = -1;
+static void wake_init(void)
+{
+    int e = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (e >= 0) { g_wake_r = g_wake_w = e; return; }
+    int p[2];
+    if (pipe(p) == 0) {
+        for (int i = 0; i < 2; i++) { fcntl(p[i], F_SETFL, fcntl(p[i], F_GETFL) | O_NONBLOCK); fcntl(p[i], F_SETFD, FD_CLOEXEC); }
+        g_wake_r = p[0]; g_wake_w = p[1];
+    }
+}
+void ui_wake(void)
+{
+    if (g_wake_w < 0) return;
+    uint64_t one = 1;
+    if (write(g_wake_w, &one, sizeof one) < 0) { /* already signalled (counter or pipe full): nothing to do */ }
+}
+static void wake_wait(uint32_t ms)
+{
+    if (g_wake_r < 0) { usleep((ms > 4 ? 4 : ms) * 1000); return; }      /* no descriptor: the old short sleep */
+    struct pollfd pf = { g_wake_r, POLLIN, 0 };
+    if (poll(&pf, 1, (int)ms) > 0) { uint64_t buf[8]; while (read(g_wake_r, buf, sizeof buf) > 0) { } }
+}
 
 /* ---------- PID 1 support (only when used as init of a bare rootfs) ---------- */
 static void init_as_pid1(void)
@@ -322,7 +353,7 @@ void touch_stats(int *presses, int *x, int *y, int *down)
 void touch_raw(int *rx, int *ry, int *down) { if (rx) *rx = g_tx; if (ry) *ry = g_ty; if (down) *down = g_tpress; }
 void touch_set_cal_mode(int on) { g_cal_mode = on; }
 static volatile int g_cal_req = 0;
-static void on_sigusr2(int s) { (void)s; g_cal_req = 1; }   /* kill -USR2 $(pidof bimo) -> calibration screen */
+static void on_sigusr2(int s) { (void)s; g_cal_req = 1; ui_wake(); }   /* kill -USR2 $(pidof bimo) -> calibration screen */
 static int gt_rd(uint16_t reg, uint8_t *buf, int len)
 {
     uint8_t ra[2] = { (uint8_t)(reg >> 8), (uint8_t)(reg & 0xff) };
@@ -479,9 +510,12 @@ void touch_inject(int x, int y, int ms)
     g_inj_x = x; g_inj_y = y; g_inj_until = tick_ms() + (ms > 0 ? ms : 90);
     blog("touch: inject raw %d,%d for %d ms", x, y, ms);
 }
-/* GT911 poll thread: 100 Hz, independent of the UI loop so a slow I2C
- * transaction (the bus is shared with the camera decoder) never stalls LVGL.
- * Release = explicit np=0 report OR no report for 150 ms while pressed. */
+/* GT911 poll thread: 100 Hz while the panel is in use (and for 2 s after the last report), 40 Hz otherwise,
+ * independent of the UI loop so a slow I2C transaction (the bus is shared with the camera decoder) never stalls LVGL.
+ * A touch that starts between two idle polls is not lost: the controller holds its report until it is read, and
+ * the press edge is latched here. Release = explicit np=0 report OR no report for 90 ms while pressed.
+ * g_touch_evt + ui_wake() tell the UI loop to start reading the pointer again (it stops while nothing touches). */
+static volatile int g_touch_evt = 0;
 static volatile int g_i2c_slow = 0;
 static volatile uint32_t g_press_seq = 0; static volatile int g_press_x = 0, g_press_y = 0;
 uint32_t touch_press_seq(int *rx, int *ry) { if (rx) *rx = g_press_x; if (ry) *ry = g_press_y; return g_press_seq; }
@@ -495,9 +529,9 @@ static void *touch_thread(void *a)
         if (g_inj_x >= 0) {                      /* synthetic tap: behaves exactly like chip reports */
             if (tick_ms() < g_inj_until) {
                 g_tx = g_inj_x; g_ty = g_inj_y;
-                if (!g_tpress) { g_press_x = g_tx; g_press_y = g_ty; g_press_seq++; }
+                if (!g_tpress) { g_press_x = g_tx; g_press_y = g_ty; g_press_seq++; g_touch_evt = 1; ui_wake(); }
                 g_tpress = 1; last_report = tick_ms();
-            } else g_inj_x = -1;
+            } else { g_inj_x = -1; g_tpress = 0; g_touch_evt = 1; ui_wake(); }
             usleep(10000); continue;
         }
         uint8_t b[10] = {0};
@@ -511,17 +545,17 @@ static void *touch_thread(void *a)
                 int np = st & 0x0f;
                 if (np > 0) {
                     uint8_t *p = &b[1]; g_tx = p[1] | (p[2] << 8); g_ty = p[3] | (p[4] << 8);
-                    if (!g_tpress) { g_press_x = g_tx; g_press_y = g_ty; g_press_seq++; }   /* latch the edge */
+                    if (!g_tpress) { g_press_x = g_tx; g_press_y = g_ty; g_press_seq++; g_touch_evt = 1; ui_wake(); }   /* latch the edge */
                     g_tpress = 1; last_report = tick_ms();
                 }
-                else { if (g_tpress && ++releases <= 10) blog("touch: release report"); g_tpress = 0; }
+                else { if (g_tpress && ++releases <= 10) blog("touch: release report"); if (g_tpress) { g_touch_evt = 1; ui_wake(); } g_tpress = 0; }
                 { uint8_t z = 0; gt_wr_l(0x814E, &z, 1); }
             } else if (g_tpress && tick_ms() - last_report > 90) {   /* this panel never sends np=0: the timeout IS the release (reports come every ~10 ms) */
-                g_tpress = 0;
+                g_tpress = 0; g_touch_evt = 1; ui_wake();
                 if (++timeouts <= 10) blog("touch: release by timeout (#%d)", timeouts);
             }
         } else if (++g_i2c_err == 1 || g_i2c_err % 500 == 0) blog("touch: i2c read error %d (count %d)", errno, g_i2c_err);
-        usleep(10000);
+        usleep(g_tpress || tick_ms() - last_report < 2000 ? 10000 : 25000);
     }
     return NULL;
 }
@@ -583,8 +617,16 @@ int main(int argc, char **argv)
     signal(SIGUSR2, on_sigusr2);
     signal(SIGPIPE, SIG_IGN);
     install_crash_handler();
+    wake_init();
     setpriority(PRIO_PROCESS, 0, -5);
     blog("BIMO Command OS %s starting (pid %d)", BIMO_VERSION, getpid());
+    {   /* for the log: what the kernel does with the clock when the display idles */
+        char gov[32], avail[96], khz[16];
+        sys_read_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", gov, sizeof gov);
+        sys_read_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors", avail, sizeof avail);
+        sys_read_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", khz, sizeof khz);
+        blog("cpu: governor %s (available: %s) at %s kHz, wake fd %d", gov[0] ? gov : "?", avail[0] ? avail : "?", khz[0] ? khz : "?", g_wake_r);
+    }
     cfg_load();
     sd_init();
     audio_init();
@@ -608,10 +650,12 @@ int main(int argc, char **argv)
     lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(in, touch_read);
 
+    /* both cameras start in standby; ui.c (ui_set_cam_pause_for_view) turns them on for the CAMS view, a snapshot,
+     * or the rear signal watch */
     g_front = cam_open("/dev/video0", FRONT_W, FRONT_H);
     g_rear  = cam_open("/dev/video1", REAR_W,  REAR_H);
     cam_set_params(g_front, &g_cfg.cam[0]); cam_set_params(g_rear, &g_cfg.cam[1]);
-    blog("cams: front=%p rear=%p", (void *)g_front, (void *)g_rear);
+    blog("cams: front=%p rear=%p (standby)", (void *)g_front, (void *)g_rear);
 
     mirror_init(UI_W, UI_H);
     { int cw, ch; view_gps_canvas(&cw, &ch); mirror_set_output(cw, ch); }   /* the renderer's first frames already match the map */
@@ -625,16 +669,30 @@ int main(int argc, char **argv)
     blog("ui: up");
     watchdog_start(30);
 
-    /* loop profiler: worst LVGL handler time and worst flip time per 5 s window */
+    /* The pointer is read by LVGL's own 16 ms timer only while the panel is in use: the touch thread raises
+     * g_touch_evt on a press or release edge, and the timer is paused again once nothing has touched for 400 ms
+     * and no list is still coasting (LVGL runs scroll momentum from the pointer read). */
+    lv_timer_t *touch_tmr = lv_indev_get_read_timer(in);
+    uint32_t touch_busy = tick_ms(); int touch_reading = 1;
+
+    /* loop profiler: worst LVGL handler time and worst flip time per 30 s window, and how often the loop woke */
     uint32_t prof_t0 = tick_ms(), prof_lv_max = 0, prof_flip_max = 0, prof_frames = 0, prof_lv_sum = 0, prof_loops = 0;
     for (;;) {
         uint32_t t0 = tick_ms();
+        if (g_touch_evt || g_tpress || g_cal_mode) {
+            g_touch_evt = 0; touch_busy = t0;
+            if (!touch_reading && touch_tmr) { lv_timer_resume(touch_tmr); lv_timer_ready(touch_tmr); touch_reading = 1; }
+        } else if (touch_reading && touch_tmr && t0 - touch_busy > 400 && lv_indev_get_state(in) == LV_INDEV_STATE_RELEASED &&
+                   lv_indev_get_scroll_obj(in) == NULL) {
+            lv_timer_pause(touch_tmr); touch_reading = 0;
+        }
+        ui_frame_poll();                 /* a decoded mirror / map frame or a camera frame goes on screen now */
         uint32_t idle = lv_timer_handler();
         uint32_t t1 = tick_ms();
         if (t1 - t0 > prof_lv_max) prof_lv_max = t1 - t0;
         prof_lv_sum += t1 - t0; prof_loops++;
         if (g_dump) { dump_ui(); g_dump = 0; }
-        if (g_cal_req) { g_cal_req = 0; ui_calibrate_start(); }
+        if (g_cal_req) { g_cal_req = 0; ui_calibrate_start(); idle = 0; }
         if (g_dirty) {
             int back = g_cur ^ 1, done = 0;
             if (g_g2dfd >= 0) {
@@ -649,12 +707,13 @@ int main(int argc, char **argv)
             prof_frames++;
         }
         if (t1 - prof_t0 >= 30000) {
-            blog("prof: lvgl max %u ms avg %u ms over %u loops, %u frames (flip max %u ms)",
-                 prof_lv_max, prof_loops ? prof_lv_sum / prof_loops : 0, prof_loops, prof_frames, prof_flip_max);
+            blog("prof: lvgl max %u ms avg %u ms over %u loops (%u wakes/s), %u frames (flip max %u ms)",
+                 prof_lv_max, prof_loops ? prof_lv_sum / prof_loops : 0, prof_loops, prof_loops * 1000 / (t1 - prof_t0), prof_frames, prof_flip_max);
             prof_t0 = t1; prof_lv_max = prof_flip_max = prof_frames = prof_lv_sum = prof_loops = 0;
         }
-        if (idle > 2) idle = 2;
-        usleep(idle * 1000);
+        /* sleep until the next LVGL timer is due (the 33 ms view tick when nothing else runs) or until ui_wake() */
+        if (idle == LV_NO_TIMER_READY || idle > 500) idle = 500;
+        if (idle) wake_wait(idle);
     }
     return 0;
 }

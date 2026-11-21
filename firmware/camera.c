@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <poll.h>
 #include <time.h>
 #include <linux/videodev2.h>
 #include "bimo.h"
@@ -32,7 +33,8 @@ struct cam {
     uint8_t *prevY;             /* GRID_W*GRID_H downsampled luma */
     /* white balance gains (8.8 fixed), seeded neutral */
     int gr, gg, gb;
-    volatile int enabled;       /* 0 = keep streaming but skip conversion */
+    volatile int mode;          /* CAM_OFF: device closed (sensor powered down) / CAM_WATCH: streaming, signal probe only /
+                                 * CAM_LIVE: streaming + conversion */
     volatile int dump_req;      /* 1 = write next raw frame to /tmp/<name>.raw */
     cam_params_t prm; volatile int prm_gen, lut_gen;
     uint8_t ylut[256];          /* contrast/brightness LUT on Y */
@@ -44,6 +46,12 @@ struct cam {
     int ae_frames; volatile int ae_on;
     int sd_fd;                  /* the sensor's v4l2 subdev node when it has its own exposure control (-1 = none) */
     int sat256;                 /* saturation 8.8 */
+    int ytab[256];              /* 298 * ylut[y] + 128: the luma term of the BT.601 conversion */
+    int cstab[256];             /* chroma scale 8.8 per luma: saturation, faded out in deep shadows */
+    uint16_t *xmap; uint8_t *gxmap; int map_w, map_vw, map_flip;   /* per output column: source x, motion-grid column */
+    int saved_exp, saved_gain;  /* exposure / gain when the camera last went to standby: the next start resumes from there */
+    int opened;                 /* the control list is logged on the first open only */
+    pthread_mutex_t wmx; pthread_cond_t wcv;   /* standby wait: cam_set_mode wakes the thread */
 };
 
 #define GRID_W 48
@@ -55,7 +63,9 @@ static int xioctl(int fd,int req,void*arg){ int r; do{ r=ioctl(fd,req,arg);}whil
 static inline int clamp8(int v){ return v<0?0:(v>255?255:v); }
 
 /* Decode NV12 (Y plane then interleaved UV), downscale to ow x oh, auto-WB,
- * write XRGB8888 into dst. Also compute luma + motion vs prevY grid. */
+ * write XRGB8888 into dst. Also compute luma + motion vs prevY grid.
+ * The per-pixel divisions (source column, grid column, shadow chroma fade) and the luma multiply come from tables
+ * built when the geometry or the picture controls change; the arithmetic is otherwise the same as before. */
 static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int padH,
                          uint32_t *dst)
 {
@@ -74,9 +84,22 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
             c->ylut[i] = (uint8_t)(v < 0 ? 0 : v > 219 ? 219 : v);       /* keep in 0..219 (BT.601 range) */
         }
         c->sat256 = c->prm.sat * 256 / 100;
+        for (int i = 0; i < 256; i++) {
+            c->ytab[i] = 298 * c->ylut[i] + 128;
+            c->cstab[i] = i < 28 ? (i * c->sat256) / 28 : c->sat256;     /* chroma fades out below Y 28: dark sensor noise stays neutral */
+        }
     }
-    const int flip_h = c->prm.flip_h, flip_v = c->prm.flip_v, sat256 = c->sat256;
-    const uint8_t *ylut = c->ylut;
+    const int flip_h = c->prm.flip_h, flip_v = c->prm.flip_v;
+    if (!c->xmap || c->map_w != w || c->map_vw != vw || c->map_flip != flip_h) {
+        if (!c->xmap) { c->xmap = malloc(sizeof(uint16_t) * (size_t)ow); c->gxmap = malloc((size_t)ow); }
+        for (int ox = 0; ox < ow; ox++) {
+            int sx = inset + (ox*vw)/ow; if (flip_h) sx = w - 1 - sx;
+            c->xmap[ox] = (uint16_t)sx; c->gxmap[ox] = (uint8_t)((ox*GRID_W)/ow);
+        }
+        c->map_w = w; c->map_vw = vw; c->map_flip = flip_h;
+    }
+    const uint16_t *xmap = c->xmap; const uint8_t *gxmap = c->gxmap;
+    const int *ytab = c->ytab, *cstab = c->cstab;
     int gr, gg, gb;
     if (c->prm.wb_auto) { gr = c->gr; gg = c->gg; gb = c->gb; }
     else { gr = c->prm.gain_r * 256 / 100; gg = c->prm.gain_g * 256 / 100; gb = c->prm.gain_b * 256 / 100; }
@@ -87,23 +110,24 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
 
     for (int oy=0; oy<oh; oy++){
         int sy = inset + (oy*vh)/oh; if (flip_v) sy = h - 1 - sy;
-        int cy = sy>>1;
+        const uint8_t *yrow = Y + (size_t)sy*w;
+        const uint8_t *uvrow = UV + (size_t)(sy>>1)*w;
         uint32_t *drow = dst + (size_t)oy*ow;
         int gy = (oy*GRID_H)/oh;
+        int *garow = gacc + gy*GRID_W, *gcrow = gcnt + gy*GRID_W;
         for (int ox=0; ox<ow; ox++){
-            int sx = inset + (ox*vw)/ow; if (flip_h) sx = w - 1 - sx;
-            int yv = Y[(size_t)sy*w + sx];
+            int sx = xmap[ox];
+            int yv = yrow[sx];
             int cx = sx & ~1;
-            int u_raw = UV[(size_t)cy*w + cx] - 128;
-            int v_raw = UV[(size_t)cy*w + cx + 1] - 128;
-            /* attenuate chroma in deep shadows (yv < 28) so dark sensor noise stays neutral */
-            int c_scale = yv < 28 ? (yv * sat256) / 28 : sat256;
+            int u_raw = uvrow[cx] - 128;
+            int v_raw = uvrow[cx + 1] - 128;
+            int c_scale = cstab[yv];
             int U = (u_raw * c_scale) >> 8;
             int V = (v_raw * c_scale) >> 8;
-            int Cc = ylut[yv];
-            int r = (298*Cc + 409*V + 128) >> 8;
-            int g = (298*Cc - 100*U - 208*V + 128) >> 8;
-            int b = (298*Cc + 516*U + 128) >> 8;
+            int yc = ytab[yv];
+            int r = (yc + 409*V) >> 8;
+            int g = (yc - 100*U - 208*V) >> 8;
+            int b = (yc + 516*U) >> 8;
             r = clamp8(r); g = clamp8(g); b = clamp8(b);
             /* only accumulate well-lit, near-neutral pixels for gray-world AWB (reject colored LEDs/lights in dark scenes) */
             if (yv >= 65 && yv <= 205 && u_raw > -32 && u_raw < 32 && v_raw > -32 && v_raw < 32) {
@@ -115,8 +139,8 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
             int bb = clamp8((b*gb)>>8);
             drow[ox] = 0xff000000u | (rr<<16) | (ggc<<8) | bb;
             lumaSum += yv;
-            int gx = (ox*GRID_W)/ow;
-            gacc[gy*GRID_W+gx] += yv; gcnt[gy*GRID_W+gx]++;
+            int gx = gxmap[ox];
+            garow[gx] += yv; gcrow[gx]++;
         }
     }
     (void)gi;
@@ -279,7 +303,8 @@ static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
     if(!sizeimage) sizeimage = w*h*3/2;
     int padH = (int)((sizeimage*2/3)/w);
     if(padH < h) padH = h;
-    {
+    int first = !c->opened; c->opened = 1;       /* the format and control list are logged once: the camera now starts each time it is shown */
+    if (first) {
         uint32_t pf = f.fmt.pix_mp.pixelformat;
         blog("cam %s: fmt %c%c%c%c %dx%d planes=%d bpl=%u sizeimage=%u padH=%d field=%d cs=%d",
              c->dev, pf & 0xff, (pf >> 8) & 0xff, (pf >> 16) & 0xff, (pf >> 24) & 0xff, w, h,
@@ -333,11 +358,12 @@ static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
         int init_exp  = c->exp_max / 256 > 8000 ? 8000 : 4000;
         if (init_exp < c->exp_min) init_exp = c->exp_min;
         int init_gain = c->gain_min > 0 ? c->gain_min : 16;
+        if (c->saved_exp > 0 && c->saved_gain > 0) { init_exp = c->saved_exp; init_gain = c->saved_gain; }   /* back from standby: resume where the exposure was */
         c->exp_cur = -1; c->gain_cur = -1;
         apply_sensor_exp_gain(c, fd, init_exp, init_gain);
-        blog("cam %s: AE %s exp 0x%x [%d..%d] cur %d, gain 0x%x [%d..%d] cur %d", c->dev, c->ae_exp_id ? "on" : "unavailable",
+        if (first) blog("cam %s: AE %s exp 0x%x [%d..%d] cur %d, gain 0x%x [%d..%d] cur %d", c->dev, c->ae_exp_id ? "on" : "unavailable",
              c->ae_exp_id, c->exp_min, c->exp_max, c->exp_cur, c->ae_gain_id, c->gain_min, c->gain_max, c->gain_cur);
-    } else {
+    } else if (first) {
         blog("cam %s: AE disabled (rear analog decoder)", c->dev);
     }
     *pw=w; *ph=h; *ppadH=padH;
@@ -346,11 +372,28 @@ static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
 
 #include <sys/resource.h>
 #include <sys/syscall.h>
+/* CAM_WATCH: mean luma from a sparse grid of the raw Y plane (every 16th pixel of every 16th line), enough for the
+ * signal test the rear auto-takeover needs. No conversion, no picture. */
+static int probe_luma(const uint8_t *buf, int w, int h)
+{
+    long sum = 0; int n = 0;
+    for (int y = 8; y < h - 8; y += 16) { const uint8_t *row = buf + (size_t)y * w; for (int x = 8; x < w - 8; x += 16) { sum += row[x]; n++; } }
+    return n ? (int)(sum / n) : 0;
+}
+static void cam_standby_wait(struct cam *c)
+{
+    pthread_mutex_lock(&c->wmx);
+    while (c->run && c->mode == CAM_OFF) pthread_cond_wait(&c->wcv, &c->wmx);
+    pthread_mutex_unlock(&c->wmx);
+}
 static void *cam_thread(void *arg)
 {
     struct cam *c = arg;
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 8);   /* conversion yields to the UI thread */
     while (c->run){
+        /* standby: the device stays closed (no capture interrupts, no conversion, the driver powers the sensor down)
+         * until a view or the takeover watch asks for the camera */
+        if (c->mode == CAM_OFF) { cam_standby_wait(c); continue; }
         int fd = open(c->dev, O_RDWR | O_CLOEXEC);
         if (fd<0){ usleep(300000); continue; }
         int w,h,padH;
@@ -375,13 +418,12 @@ static void *cam_thread(void *arg)
             for(int b=0;b<mapped;b++) munmap(map[b],maplen[b]);
             close(fd); usleep(300000); continue;
         }
+        blog("cam %s: streaming (%s)", c->dev, c->mode == CAM_LIVE ? "live" : "signal watch");
 
-        uint32_t last_conv = 0, last_sig = 0;
+        uint32_t last_conv = 0, last_sig = 0, last_probe = 0;
         const uint32_t MIN_INTERVAL = 50;   /* ~20fps cap: smooth camera preview while leaving CPU headroom */
-        while (c->run){
-            struct v4l2_buffer buf; struct v4l2_plane pl; memset(&buf,0,sizeof buf); memset(&pl,0,sizeof pl);
-            buf.type=type; buf.memory=V4L2_MEMORY_MMAP; buf.length=1; buf.m.planes=&pl;
-            if (xioctl(fd,VIDIOC_DQBUF,&buf)<0){ if(errno==EINVAL||errno==ENODEV) break; usleep(10000); continue; }
+        int use_poll = 1;
+        while (c->run && c->mode != CAM_OFF){
             uint32_t t = now_ms();
             if (t - last_sig >= 500) {       /* poll analog signal-lock status */
                 last_sig = t;
@@ -390,13 +432,27 @@ static void *cam_thread(void *arg)
                     c->sig_ok = (vi.status & V4L2_IN_ST_NO_SIGNAL) ? 0 : 1;
                 else c->sig_ok = 1;
             }
+            /* wait for a frame with a timeout, so a standby request is seen even when the input delivers nothing
+             * (a rear AV input without a signal may never complete a buffer) */
+            if (use_poll) {
+                struct pollfd pf = { fd, POLLIN, 0 };
+                int pr = poll(&pf, 1, 200);
+                if (pr == 0) continue;
+                if (pr < 0 && errno == EINTR) continue;
+                if (pr < 0 || (pf.revents & (POLLERR | POLLNVAL))) { use_poll = 0; blog("cam %s: poll not usable (%d, 0x%x): blocking reads", c->dev, pr < 0 ? errno : 0, (unsigned)pf.revents); }
+            }
+            struct v4l2_buffer buf; struct v4l2_plane pl; memset(&buf,0,sizeof buf); memset(&pl,0,sizeof pl);
+            buf.type=type; buf.memory=V4L2_MEMORY_MMAP; buf.length=1; buf.m.planes=&pl;
+            if (xioctl(fd,VIDIOC_DQBUF,&buf)<0){ if(errno==EINVAL||errno==ENODEV) break; usleep(10000); continue; }
+            t = now_ms();
             if (c->dump_req) {
                 c->dump_req = 0;
                 char pth[64]; snprintf(pth, sizeof pth, "/tmp/cam%c.raw", c->dev[strlen(c->dev)-1]);
                 FILE *df = fopen(pth, "wb");
                 if (df) { fwrite(map[buf.index], 1, maplen[buf.index], df); fclose(df); blog("cam %s: raw frame -> %s (%u bytes, used %u)", c->dev, pth, maplen[buf.index], pl.bytesused); }
             }
-            if (c->enabled && t - last_conv >= MIN_INTERVAL) {
+            int mode = c->mode;
+            if (mode == CAM_LIVE && t - last_conv >= MIN_INTERVAL) {
                 last_conv = t;
                 int back = (c->cur+1)%3; if(back==c->cur) back=(back+1)%3;
                 convert_nv12(c, map[buf.index], w, h, padH, c->rgb[back]);
@@ -408,13 +464,27 @@ static void *cam_thread(void *arg)
                 else if (c->luma > 6) c->luma_ok = 1;
                 else if (c->luma < 2) c->luma_ok = 0;
                 if (c->ae_exp_id && c->ae_on && (++c->ae_frames % 6) == 0) cam_ae_step(c, fd);
+                ui_wake();                   /* the UI thread sleeps until there is something to show */
+            } else if (mode == CAM_WATCH && t - last_probe >= 250) {
+                /* signal watch (rear auto-takeover): 4 probes a second keep live / luma_ok current without a picture */
+                last_probe = t;
+                c->luma = probe_luma(map[buf.index], w, h);
+                c->last_ms = t; c->live = 1;
+                int was = c->luma_ok;
+                if (c->is_front) c->luma_ok = 1;
+                else if (c->luma > 6) c->luma_ok = 1;
+                else if (c->luma < 2) c->luma_ok = 0;
+                if (was != c->luma_ok) ui_wake();
             }
             xioctl(fd,VIDIOC_QBUF,&buf);   /* always requeue to keep stream flowing */
         }
         xioctl(fd,VIDIOC_STREAMOFF,&type);
+        if (c->ae_exp_id && c->exp_cur > 0 && c->gain_cur > 0) { c->saved_exp = c->exp_cur; c->saved_gain = c->gain_cur; }
         if (c->sd_fd >= 0) { close(c->sd_fd); c->sd_fd = -1; }
         for(int b=0;b<mapped;b++) munmap(map[b],maplen[b]);
         close(fd);
+        c->live = 0; c->luma_ok = c->is_front;      /* no stale "signal" while the camera is off */
+        if (c->run && c->mode == CAM_OFF) blog("cam %s: standby", c->dev);
     }
     return NULL;
 }
@@ -426,7 +496,8 @@ cam_t *cam_open(const char *dev, int ow, int oh)
     strncpy(c->dev,dev,sizeof(c->dev)-1);
     c->is_front = (strstr(dev,"video0")!=NULL);
     c->ow=ow; c->oh=oh; c->cur=-1; c->run=1; c->gr=256; c->gg=256; c->gb=256;
-    c->sig_ok=1; c->luma_ok=c->is_front; c->enabled=1; c->ae_on=c->is_front;
+    c->sig_ok=1; c->luma_ok=c->is_front; c->mode=CAM_OFF; c->ae_on=c->is_front; c->sd_fd=-1;
+    pthread_mutex_init(&c->wmx,NULL); pthread_cond_init(&c->wcv,NULL);
     cam_params_default(&c->prm); c->prm_gen=1; c->lut_gen=0;
     for(int i=0;i<3;i++){ c->rgb[i]=calloc((size_t)ow*oh,4); if(!c->rgb[i]){ cam_close(c); return NULL; } }
     c->prevY = calloc(GRID_W*GRID_H,1);
@@ -437,9 +508,9 @@ cam_t *cam_open(const char *dev, int ow, int oh)
 void cam_close(cam_t *c)
 {
     if(!c) return;
-    if(c->run){ c->run=0; pthread_join(c->th,NULL); }
+    if(c->run){ pthread_mutex_lock(&c->wmx); c->run=0; pthread_cond_broadcast(&c->wcv); pthread_mutex_unlock(&c->wmx); pthread_join(c->th,NULL); }
     for(int i=0;i<3;i++) free(c->rgb[i]);
-    free(c->prevY);
+    free(c->prevY); free(c->xmap); free(c->gxmap);
     free(c);
 }
 
@@ -460,8 +531,12 @@ int cam_live(cam_t *c){
     return (now_ms()-c->last_ms) < 2500 ? 1 : 0;   /* widened: tolerate brief stalls */
 }
 int cam_luma_ok(cam_t *c){ return c ? c->luma_ok : 0; }
-void cam_set_enabled(cam_t *c, int on){ if(c) c->enabled = on; }
-int  cam_enabled(cam_t *c){ return c ? c->enabled : 0; }
+void cam_set_mode(cam_t *c, int mode)
+{
+    if (!c || c->mode == mode) return;
+    pthread_mutex_lock(&c->wmx); c->mode = mode; pthread_cond_broadcast(&c->wcv); pthread_mutex_unlock(&c->wmx);
+}
+int  cam_mode(cam_t *c){ return c ? c->mode : CAM_OFF; }
 void cam_request_dump(cam_t *c){ if(c) c->dump_req = 1; }
 void cam_set_ae(cam_t *c, int on){ if(c) c->ae_on = on; }
 int  cam_get_ae(cam_t *c, int *exp, int *gain){ if(!c) return 0; if(exp) *exp = c->exp_cur; if(gain) *gain = c->gain_cur; return c->ae_exp_id ? c->ae_on : 0; }

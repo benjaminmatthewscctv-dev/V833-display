@@ -167,6 +167,7 @@ static int decode_frame(src_t *s, const uint8_t *jpg, size_t n)
             pthread_mutex_lock(&omx);
             o_cur = hw; o_seq++; o_x0 = x0; o_y0 = y0; o_iw = iw; o_ih = ih;
             pthread_mutex_unlock(&omx);
+            ui_wake();                         /* the UI loop sleeps until a frame is ready */
             s->pub.dec_ms = (int)(tick_ms() - t0);
             return 0;
         }
@@ -197,6 +198,7 @@ static int decode_frame(src_t *s, const uint8_t *jpg, size_t n)
     pthread_mutex_lock(&omx);
     o_cur = w; o_seq++; o_x0 = x0; o_y0 = y0; o_iw = iw; o_ih = ih;
     pthread_mutex_unlock(&omx);
+    ui_wake();
     s->pub.dec_ms = (int)(tick_ms() - t0);
     return 0;
 }
@@ -248,6 +250,7 @@ static void on_h264(src_t *s, const uint8_t *p, size_t n)
         pthread_mutex_lock(&omx);
         o_cur = hw; o_seq++; o_x0 = x0; o_y0 = y0; o_iw = iw; o_ih = ih;
         pthread_mutex_unlock(&omx);
+        ui_wake();
         s->pub.dec_ms = (int)(tick_ms() - t0); s->h264_pic_ms = tick_ms(); s->h264_nopic = 0;
     } else if (++s->h264_nopic >= 5 && tick_ms() - s->h264_pic_ms > 1000 && tick_ms() - s->h264_ask_ms > 3000) {
         /* only after several frames IN A ROW gave nothing: a still phone screen sends no frames, so "no picture for a

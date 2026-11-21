@@ -101,36 +101,36 @@ void view_radar_tick(void)
     seen = r.gen;
     int is_laser = !strcasecmp(r.band, "Laser");
     if (r.alert) {
-        lv_label_set_text(lbl_band, r.band[0] ? r.band : "ALERT");
-        lv_obj_set_style_text_color(lbl_band, (!strcasecmp(r.band, "Ka") || is_laser) ? C_ALERT : C_WARN, 0);
+        ui_text(lbl_band, r.band[0] ? r.band : "ALERT");
+        ui_text_color(lbl_band, (!strcasecmp(r.band, "Ka") || is_laser) ? C_ALERT : C_WARN);
         if (is_laser || r.freq <= 0.001) {
-            lv_label_set_text(lbl_freq, is_laser ? "LASER PULSE" : "ACTIVE ALERT");
+            ui_text(lbl_freq, is_laser ? "LASER PULSE" : "ACTIVE ALERT");
         } else {
             char fb[24]; snprintf(fb, sizeof fb, "%.3f GHz", r.freq);
-            lv_label_set_text(lbl_freq, fb);
+            ui_text(lbl_freq, fb);
         }
-        lv_obj_set_style_text_color(lbl_freq, is_laser ? C_ALERT : C_FG, 0);
-        lv_label_set_text(lbl_text, r.text);
-        lv_obj_set_style_text_color(lbl_text, C_FG, 0);
-        lv_label_set_text(lbl_state, is_laser ? "LASER ALERT" : "RADAR ALERT");
-        lv_obj_set_style_text_color(lbl_state, C_ALERT, 0);
+        ui_text_color(lbl_freq, is_laser ? C_ALERT : C_FG);
+        ui_text(lbl_text, r.text);
+        ui_text_color(lbl_text, C_FG);
+        ui_text(lbl_state, is_laser ? "LASER ALERT" : "RADAR ALERT");
+        ui_text_color(lbl_state, C_ALERT);
     } else if (r.band[0] && strcmp(r.band, "-")) {
-        lv_label_set_text(lbl_band, r.band);
-        lv_obj_set_style_text_color(lbl_band, C_OK, 0);
+        ui_text(lbl_band, r.band);
+        ui_text_color(lbl_band, C_OK);
         if (r.freq > 0.001) {
             char fb[24]; snprintf(fb, sizeof fb, "%.3f GHz", r.freq);
-            lv_label_set_text(lbl_freq, fb);
+            ui_text(lbl_freq, fb);
         } else {
-            lv_label_set_text(lbl_freq, "SCANNING");
+            ui_text(lbl_freq, "SCANNING");
         }
-        lv_obj_set_style_text_color(lbl_freq, C_FG2, 0);
-        lv_label_set_text(lbl_text, r.text);
-        lv_obj_set_style_text_color(lbl_text, C_MUTED, 0);
-        lv_label_set_text(lbl_state, r.muted ? "ARMED  ·  MUTED" : "ARMED  ·  SCANNING");
-        lv_obj_set_style_text_color(lbl_state, C_OK, 0);
+        ui_text_color(lbl_freq, C_FG2);
+        ui_text(lbl_text, r.text);
+        ui_text_color(lbl_text, C_MUTED);
+        ui_text(lbl_state, r.muted ? "ARMED  ·  MUTED" : "ARMED  ·  SCANNING");
+        ui_text_color(lbl_state, C_OK);
     } else {
-        lv_label_set_text(lbl_band, "--"); lv_obj_set_style_text_color(lbl_band, C_DIM, 0);
-        lv_label_set_text(lbl_freq, ""); lv_label_set_text(lbl_text, "");
+        ui_text(lbl_band, "--"); ui_text_color(lbl_band, C_DIM);
+        ui_text(lbl_freq, ""); ui_text(lbl_text, "");
     }
     for (int i = 0; i < 9; i++) {
         lv_obj_set_style_bg_opa(bars[i], (i < r.str) ? LV_OPA_COVER : LV_OPA_20, 0);
@@ -142,10 +142,10 @@ void view_radar_tick(void)
                     on ? (r.alert ? C_ALERT : C_ACCENT) : C_DIM);
     }
     if (!r.speed) { int gs = gps_speed_mph(); if (gs >= 0) r.speed = gs; }   /* the GPS view's source when the detector sends none */
-    if (r.speed) lv_label_set_text_fmt(lbl_speed, "%d", r.speed); else lv_label_set_text(lbl_speed, "--");
-    if (r.limit) lv_label_set_text_fmt(lbl_limit, "%d", r.limit); else lv_label_set_text(lbl_limit, "--");
-    lv_obj_set_style_text_color(lbl_speed, (r.speed && r.limit && r.speed > r.limit + 5) ? C_ALERT : C_FG, 0);
-    lv_label_set_text(lbl_mode, r.mode[0] ? r.mode : "--");
+    if (r.speed) ui_textf(lbl_speed, "%d", r.speed); else ui_text(lbl_speed, "--");
+    if (r.limit) ui_textf(lbl_limit, "%d", r.limit); else ui_text(lbl_limit, "--");
+    ui_text_color(lbl_speed, (r.speed && r.limit && r.speed > r.limit + 5) ? C_ALERT : C_FG);
+    ui_text(lbl_mode, r.mode[0] ? r.mode : "--");
     if (r.muted) lv_obj_add_state(btn_mute, LV_STATE_CHECKED); else lv_obj_clear_state(btn_mute, LV_STATE_CHECKED);
     ui_mark_dirty();
 }
@@ -156,23 +156,23 @@ void view_radar_slow(void)
     radar_t r; hub_radar(&r); hub_client_t rn;
     int has = hub_client_by_role("radar", &rn) == 0;
     if (!r.alert) {
-        lv_label_set_text(lbl_state, has ? (r.muted ? "ARMED  ·  MUTED" : "ARMED  ·  SCANNING") : "NO DETECTOR CONNECTED");
-        lv_obj_set_style_text_color(lbl_state, has ? C_OK : C_MUTED, 0);
+        ui_text(lbl_state, has ? (r.muted ? "ARMED  ·  MUTED" : "ARMED  ·  SCANNING") : "NO DETECTOR CONNECTED");
+        ui_text_color(lbl_state, has ? C_OK : C_MUTED);
     }
-    if (has) lv_label_set_text_fmt(kv_node, "%s  ·  %s  ·  v%s", rn.name, rn.ip, rn.ver); else lv_label_set_text(kv_node, "waiting for radar agent (hub role 'radar')");
-    lv_label_set_text_fmt(kv_count, "%u", r.count);
+    if (has) ui_textf(kv_node, "%s  ·  %s  ·  v%s", rn.name, rn.ip, rn.ver); else ui_text(kv_node, "waiting for radar agent (hub role 'radar')");
+    ui_textf(kv_count, "%u", r.count);
     if (r.count || (r.band[0] && strcmp(r.band, "-"))) {
         char lb[96];
         if (!strcasecmp(r.band, "Laser")) snprintf(lb, sizeof lb, "LASER  %s  ·  %s ago", r.dir, fmt_age(tick_ms() - r.ms, b, sizeof b));
         else snprintf(lb, sizeof lb, "%s  %.3f GHz  %s  ·  %s ago", r.band, r.freq, r.dir, fmt_age(tick_ms() - r.ms, b, sizeof b));
-        lv_label_set_text(kv_last, lb);
+        ui_text(kv_last, lb);
     }
-    else lv_label_set_text(kv_last, "-");
+    else ui_text(kv_last, "-");
     if (g_cfg.radar_tone) lv_obj_add_state(btn_tone, LV_STATE_CHECKED); else lv_obj_clear_state(btn_tone, LV_STATE_CHECKED);
     hub_event_t ev[24]; int n = hub_events(ev, 24); int k = 0;
     for (int i = 0; i < n && k < 10; i++) if (!strcmp(ev[i].title, "RADAR")) {
-        lv_label_set_text_fmt(hist[k], "%s   %s", fmt_age(tick_ms() - ev[i].ms, b, sizeof b), ev[i].msg); k++;
+        ui_textf(hist[k], "%s   %s", fmt_age(tick_ms() - ev[i].ms, b, sizeof b), ev[i].msg); k++;
     }
-    for (; k < 10; k++) lv_label_set_text(hist[k], "");
-    if (k == 0) lv_label_set_text(hist[0], "no alerts yet");
+    for (; k < 10; k++) ui_text(hist[k], "");
+    if (k == 0) ui_text(hist[0], "no alerts yet");
 }

@@ -82,7 +82,7 @@ static void chat_build(lv_obj_t *c, hubview_t *h)
     lv_bar_set_range(h->talk_bar, 0, 100); lv_obj_add_flag(h->talk_bar, LV_OBJ_FLAG_HIDDEN);
     h->chat_ta = lv_textarea_create(h->chatp); lv_obj_set_size(h->chat_ta, 350, 40); lv_obj_align(h->chat_ta, LV_ALIGN_BOTTOM_LEFT, 120, 0);
     lv_textarea_set_one_line(h->chat_ta, 1); lv_textarea_set_placeholder_text(h->chat_ta, "say something to BIMO");
-    lv_obj_set_style_bg_color(h->chat_ta, C_BG2, 0); lv_obj_set_style_text_color(h->chat_ta, C_FG, 0); lv_obj_set_style_border_color(h->chat_ta, C_LINE2, 0);
+    lv_obj_set_style_bg_color(h->chat_ta, C_BG2, 0); ui_text_color(h->chat_ta, C_FG); lv_obj_set_style_border_color(h->chat_ta, C_LINE2, 0);
     lv_obj_set_style_text_font(h->chat_ta, F_SM, 0); ui_keyboard_attach(h->chat_ta);
     h->chat_btn = ui_button(h->chatp, "SEND", 110, 40, C_ACCENT); lv_obj_align(h->chat_btn, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
     lv_obj_add_event_cb(h->chat_btn, chat_send_cb, LV_EVENT_CLICKED, h);
@@ -97,7 +97,7 @@ static void talk_refresh(hubview_t *h)
     else lv_obj_add_flag(h->talk_bar, LV_OBJ_FLAG_HIDDEN);
     if (st == shown) return;
     shown = st;
-    lv_label_set_text(lbl, st == 1 ? "..." : st == 2 ? "LISTEN" : st == 3 ? "STOP" : "TALK");
+    ui_text(lbl, st == 1 ? "..." : st == 2 ? "LISTEN" : st == 3 ? "STOP" : "TALK");
     if (st == 4 && !h->talk_seen) { h->talk_seen = 1; h->chat_pending = 1; h->chat_sent_ms = tick_ms(); h->chat_gen = 0; }   /* the deck will echo what it heard, then answer */
     if (st == -1) { ui_toast("BIMO", voice_error(), C_WARN); }
     ui_mark_dirty();
@@ -117,12 +117,12 @@ static void chat_refresh(hubview_t *h)
         if (i < show) {
             hub_chat_t *l = &lines[n - show + i];
             int owner = !strcmp(l->who, "owner");
-            lv_label_set_text_fmt(h->chat_lbl[i], "%s  %s", owner ? "YOU " : "BIMO", l->text);
-            lv_obj_set_style_text_color(h->chat_lbl[i], owner ? C_FG2 : C_ACCENT, 0);
+            ui_textf(h->chat_lbl[i], "%s  %s", owner ? "YOU " : "BIMO", l->text);
+            ui_text_color(h->chat_lbl[i], owner ? C_FG2 : C_ACCENT);
         } else if (i == show && extra) {
-            lv_label_set_text(h->chat_lbl[i], tick_ms() - h->chat_sent_ms > 90000 ? "BIMO  (no answer - is the deck online?)" : voice_state() == 4 ? "BIMO  listening to you..." : "BIMO  thinking...");
-            lv_obj_set_style_text_color(h->chat_lbl[i], C_MUTED, 0);
-        } else lv_label_set_text(h->chat_lbl[i], "");
+            ui_text(h->chat_lbl[i], tick_ms() - h->chat_sent_ms > 90000 ? "BIMO  (no answer - is the deck online?)" : voice_state() == 4 ? "BIMO  listening to you..." : "BIMO  thinking...");
+            ui_text_color(h->chat_lbl[i], C_MUTED);
+        } else ui_text(h->chat_lbl[i], "");
     }
     ui_mark_dirty();
 }
@@ -240,34 +240,34 @@ static void refresh(hubview_t *h)
     if (!ok) {
         if (h->node_id != -1 || h->gen_seen == 0) {
             h->node_id = -1; h->gen_seen = 1;
-            lv_label_set_text(h->hdr_name, "offline"); lv_obj_set_style_text_color(h->hdr_name, C_MUTED, 0);
-            lv_label_set_text(h->hdr_meta, "");
+            ui_text(h->hdr_name, "offline"); ui_text_color(h->hdr_name, C_MUTED);
+            ui_text(h->hdr_meta, "");
             lv_obj_add_flag(h->hdr_live, LV_OBJ_FLAG_HIDDEN);
             lv_obj_clear_flag(h->empty, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(h->empty);
             char ip[24]; net_primary_ip(ip, sizeof ip);
-            lv_label_set_text_fmt(h->empty_hint, "hub address  %s : %d", ip, PORT_HUB);
+            ui_textf(h->empty_hint, "hub address  %s : %d", ip, PORT_HUB);
             for (int i = 0; i < MAX_TILES; i++) lv_obj_add_flag(lv_obj_get_parent(h->tile[i][0]), LV_OBJ_FLAG_HIDDEN);
             lv_obj_clean(h->ctls); h->ctl_layout_gen = -1;
-            for (int i = 0; i < 12; i++) lv_label_set_text(h->log_lbl[i], "");
+            for (int i = 0; i < 12; i++) ui_text(h->log_lbl[i], "");
             ui_mark_dirty();
         }
         return;
     }
     if (cl.id != h->node_id) { h->node_id = cl.id; h->gen_seen = 0; h->ctl_layout_gen = -1; lv_obj_add_flag(h->empty, LV_OBJ_FLAG_HIDDEN); }
     char b[64];
-    lv_label_set_text_fmt(h->hdr_meta, "%s  ·  v%s  ·  up %s", cl.ip, cl.ver, fmt_uptime((tick_ms() - cl.since_ms) / 1000, b, sizeof b));
+    ui_textf(h->hdr_meta, "%s  ·  v%s  ·  up %s", cl.ip, cl.ver, fmt_uptime((tick_ms() - cl.since_ms) / 1000, b, sizeof b));
     if (cl.gen == h->gen_seen) return;
     h->gen_seen = cl.gen;
-    lv_label_set_text(h->hdr_name, cl.name); lv_obj_set_style_text_color(h->hdr_name, C_OK, 0);
+    ui_text(h->hdr_name, cl.name); ui_text_color(h->hdr_name, C_OK);
     /* tiles */
     for (int i = 0; i < MAX_TILES; i++) {
         lv_obj_t *tile = lv_obj_get_parent(h->tile[i][0]);
         if (i < cl.ntelem) {
             hub_telem_t *t = &cl.telem[i];
             lv_obj_clear_flag(tile, LV_OBJ_FLAG_HIDDEN);
-            lv_label_set_text(h->tile[i][0], t->label);
-            if (t->is_text) lv_label_set_text(h->tile[i][1], t->text);
-            else { char vb[48]; snprintf(vb, sizeof vb, "%.*f %s", (t->v == (int)t->v) ? 0 : 1, t->v, t->unit); lv_label_set_text(h->tile[i][1], vb); }
+            ui_text(h->tile[i][0], t->label);
+            if (t->is_text) ui_text(h->tile[i][1], t->text);
+            else { char vb[48]; snprintf(vb, sizeof vb, "%.*f %s", (t->v == (int)t->v) ? 0 : 1, t->v, t->unit); ui_text(h->tile[i][1], vb); }
             if (t->has_range && !t->is_text) {
                 lv_obj_clear_flag(h->tile[i][2], LV_OBJ_FLAG_HIDDEN);
                 double r = t->max - t->min; int pct = r > 0 ? (int)((t->v - t->min) * 100 / r) : 0;
@@ -292,9 +292,9 @@ static void refresh(hubview_t *h)
     for (int i = 0; i < 12; i++) {
         if (i < n) {
             int idx = (cl.loghead - n + i + HUB_LOG_N * 2) % HUB_LOG_N;
-            lv_label_set_text(h->log_lbl[i], cl.log[idx]);
-            lv_obj_set_style_text_color(h->log_lbl[i], strstr(cl.log[idx], " !! ") ? C_ALERT : strstr(cl.log[idx], "  ! ") ? C_WARN : C_FG2, 0);
-        } else lv_label_set_text(h->log_lbl[i], "");
+            ui_text(h->log_lbl[i], cl.log[idx]);
+            ui_text_color(h->log_lbl[i], strstr(cl.log[idx], " !! ") ? C_ALERT : strstr(cl.log[idx], "  ! ") ? C_WARN : C_FG2);
+        } else ui_text(h->log_lbl[i], "");
     }
     ui_mark_dirty();
 }

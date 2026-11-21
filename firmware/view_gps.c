@@ -117,30 +117,30 @@ static void voice_ui_sync(const nav_t *nv)
     int muted = nv->vmute || !strcmp(nv->vmode, "mute");
     const char *ms = vmode_short(nv->vmode);
     if (side_voice_lbl) {
-        if (muted) lv_label_set_text_fmt(side_voice_lbl, "MUTED (%d%%)", vol);
-        else lv_label_set_text_fmt(side_voice_lbl, "%d%%  ·  %s", vol, ms);
-        lv_obj_set_style_text_color(side_voice_lbl, muted ? C_WARN : C_ACCENT, 0);
+        if (muted) ui_textf(side_voice_lbl, "MUTED (%d%%)", vol);
+        else ui_textf(side_voice_lbl, "%d%%  ·  %s", vol, ms);
+        ui_text_color(side_voice_lbl, muted ? C_WARN : C_ACCENT);
     }
     if (side_vmute) {
         lv_obj_t *l = lv_obj_get_child(side_vmute, 0);
-        if (l) lv_label_set_text(l, muted ? "UNMUTE" : "MUTE");
+        if (l) ui_text(l, muted ? "UNMUTE" : "MUTE");
     }
     if (side_vmode) {
         lv_obj_t *l = lv_obj_get_child(side_vmode, 0);
-        if (l) lv_label_set_text_fmt(l, "MODE: %s", ms);
+        if (l) ui_textf(l, "MODE: %s", ms);
     }
     if (det_vlbl) {
-        if (muted) lv_label_set_text(det_vlbl, "MUTED");
-        else lv_label_set_text_fmt(det_vlbl, "VOL %d%%", vol);
-        lv_obj_set_style_text_color(det_vlbl, muted ? C_WARN : C_ACCENT, 0);
+        if (muted) ui_text(det_vlbl, "MUTED");
+        else ui_textf(det_vlbl, "VOL %d%%", vol);
+        ui_text_color(det_vlbl, muted ? C_WARN : C_ACCENT);
     }
     if (det_vmute) {
         lv_obj_t *l = lv_obj_get_child(det_vmute, 0);
-        if (l) lv_label_set_text(l, muted ? "UNMUTE" : "MUTE");
+        if (l) ui_text(l, muted ? "UNMUTE" : "MUTE");
     }
     if (det_vmode) {
         lv_obj_t *l = lv_obj_get_child(det_vmode, 0);
-        if (l) lv_label_set_text_fmt(l, "VOICE: %s", ms);
+        if (l) ui_textf(l, "VOICE: %s", ms);
     }
 }
 /* MAP mode geometry: full screen (gps_full: the rail and the top bar go away, 1600x720, the deck renders that size) or the
@@ -171,22 +171,22 @@ static void side_refresh(void)
     nav_t nv; hub_nav(&nv);
     voice_ui_sync(&nv);
     if (nv.active) {
-        lv_label_set_text(side_dist, nv.dist[0] ? nv.dist : "");
-        lv_label_set_text(side_step, nv.step[0] && strcmp(nv.step, "--") ? nv.step : "waiting for a fix");
-        lv_label_set_text_fmt(side_eta, "%s left  ·  ETA %s\n%s", nv.remaining, nv.eta, nv.dest);
-    } else { lv_label_set_text(side_dist, ""); lv_label_set_text(side_step, "no route"); lv_label_set_text(side_eta, ""); }
+        ui_text(side_dist, nv.dist[0] ? nv.dist : "");
+        ui_text(side_step, nv.step[0] && strcmp(nv.step, "--") ? nv.step : "waiting for a fix");
+        ui_textf(side_eta, "%s left  ·  ETA %s\n%s", nv.remaining, nv.eta, nv.dest);
+    } else { ui_text(side_dist, ""); ui_text(side_step, "no route"); ui_text(side_eta, ""); }
 
     road_t rd; hub_road(&rd);
     int fresh = rd.ms && tick_ms() - rd.ms < 30000;
     int gmph = gps_speed_mph();
     int smph = (gmph >= 0) ? gmph : (fresh && rd.mph >= 0) ? rd.mph : (r.speed > 0 ? r.speed : -1);
-    if (smph >= 0) lv_label_set_text_fmt(side_speed, "%d mph", smph); else lv_label_set_text(side_speed, "--");
+    if (smph >= 0) ui_textf(side_speed, "%d mph", smph); else ui_text(side_speed, "--");
     int lim = (fresh && rd.limit > 0) ? rd.limit : r.limit;
     int over = (lim > 0 && smph >= 0) ? (smph > lim + 5) : (fresh && rd.over);
-    lv_obj_set_style_text_color(side_speed, over ? C_ALERT : C_FG, 0);
-    if (lim > 0) { lv_label_set_text_fmt(side_limit, "limit %d", lim); lv_obj_set_style_text_color(side_limit, over ? C_ALERT : C_FG2, 0); }
-    else lv_label_set_text(side_limit, "");
-    lv_label_set_text(side_road, fresh ? rd.name : "");
+    ui_text_color(side_speed, over ? C_ALERT : C_FG);
+    if (lim > 0) { ui_textf(side_limit, "limit %d", lim); ui_text_color(side_limit, over ? C_ALERT : C_FG2); }
+    else ui_text(side_limit, "");
+    ui_text(side_road, fresh ? rd.name : "");
 
     int n = fresh ? rd.n : 0;
     char dir_up[12];
@@ -228,11 +228,11 @@ static void side_refresh(void)
 
     if (side_alert_box) {
         if (has_active_alert) {
-            lv_label_set_text(side_alert_title, al_title);
-            lv_obj_set_style_text_color(side_alert_title, al_col, 0);
-            lv_label_set_text(side_alert_sub, al_sub);
-            lv_obj_set_style_border_color(side_alert_box, al_col, 0);
-            lv_obj_set_style_bg_color(side_alert_box, al_bg, 0);
+            ui_text(side_alert_title, al_title);
+            ui_text_color(side_alert_title, al_col);
+            ui_text(side_alert_sub, al_sub);
+            ui_border_color(side_alert_box, al_col);
+            ui_bg_color(side_alert_box, al_bg);
             lv_obj_clear_flag(side_alert_box, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(side_alert_box, LV_OBJ_FLAG_HIDDEN);
@@ -241,35 +241,37 @@ static void side_refresh(void)
 
     if (left_alert_box) {
         if (has_active_alert) {
-            lv_label_set_text(left_alert_title, al_title);
-            lv_obj_set_style_text_color(left_alert_title, al_col, 0);
-            lv_label_set_text(left_alert_sub, al_sub);
-            lv_obj_set_style_text_color(left_alert_sub, C_FG, 0);
-            lv_obj_set_style_border_color(left_alert_box, al_col, 0);
-            lv_obj_set_style_bg_color(left_alert_box, al_bg, 0);
+            ui_text(left_alert_title, al_title);
+            ui_text_color(left_alert_title, al_col);
+            ui_text(left_alert_sub, al_sub);
+            ui_text_color(left_alert_sub, C_FG);
+            ui_border_color(left_alert_box, al_col);
+            ui_bg_color(left_alert_box, al_bg);
         } else {
             int has_r = (r.band[0] && strcmp(r.band, "-"));
             if (has_r && r.freq > 0.001) {
                 char sb[64]; snprintf(sb, sizeof sb, "RADAR %s  %.3f GHz  ·  ARMED", r.band, r.freq);
-                lv_label_set_text(left_alert_title, sb);
+                ui_text(left_alert_title, sb);
             } else {
-                lv_label_set_text(left_alert_title, has_r ? "RADAR ARMED  ·  NO ACTIVE ALERTS" : "NO ACTIVE ALERTS");
+                ui_text(left_alert_title, has_r ? "RADAR ARMED  ·  NO ACTIVE ALERTS" : "NO ACTIVE ALERTS");
             }
-            lv_obj_set_style_text_color(left_alert_title, has_r ? C_OK : C_MUTED, 0);
-            lv_label_set_text(left_alert_sub, r.text[0] ? r.text : "Laser, radar & road alerts display here");
-            lv_obj_set_style_text_color(left_alert_sub, C_MUTED, 0);
-            lv_obj_set_style_border_color(left_alert_box, C_LINE2, 0);
-            lv_obj_set_style_bg_color(left_alert_box, C_BG2, 0);
+            ui_text_color(left_alert_title, has_r ? C_OK : C_MUTED);
+            ui_text(left_alert_sub, r.text[0] ? r.text : "Laser, radar & road alerts display here");
+            ui_text_color(left_alert_sub, C_MUTED);
+            ui_border_color(left_alert_box, C_LINE2);
+            ui_bg_color(left_alert_box, C_BG2);
         }
     }
 
     int row_y0 = has_active_alert ? 368 : 304;
     int row_dy = has_active_alert ? 25 : 30;
     int max_rows = has_active_alert ? 5 : 6;
+    static int rows_laid = -1;                    /* the rows only move when the alert box comes or goes */
+    int relay = rows_laid != has_active_alert; rows_laid = has_active_alert;
     for (int i = 0; i < 6; i++) {
-        lv_obj_align(side_row[i], LV_ALIGN_TOP_LEFT, 0, row_y0 + i * row_dy);
+        if (relay) lv_obj_align(side_row[i], LV_ALIGN_TOP_LEFT, 0, row_y0 + i * row_dy);
         if (i >= max_rows) {
-            lv_label_set_text(side_row[i], "");
+            ui_text(side_row[i], "");
             continue;
         }
         if (i < n) {
@@ -278,20 +280,20 @@ static void side_refresh(void)
             if (it->m <= 0) snprintf(dist, sizeof dist, "NOW");
             else if (it->m >= 1609) snprintf(dist, sizeof dist, "%.1f mi", it->m / 1609.34);
             else snprintf(dist, sizeof dist, "%d ft", (int)(it->m * 3.281));
-            lv_label_set_text_fmt(side_row[i], "%s  %s  %s", dist, kind_word(it->kind), it->text);
+            ui_textf(side_row[i], "%s  %s  %s", dist, kind_word(it->kind), it->text);
             int warn = !strcmp(it->kind, "police") || !strcmp(it->kind, "emergency") || !strcmp(it->kind, "crash") || !strcmp(it->kind, "detection") || !strcmp(it->kind, "hazard");
-            lv_obj_set_style_text_color(side_row[i], warn ? C_ALERT : !strcmp(it->kind, "alpr") ? C_WARN : C_FG2, 0);
+            ui_text_color(side_row[i], warn ? C_ALERT : !strcmp(it->kind, "alpr") ? C_WARN : C_FG2);
         } else if (i == 0 && !r.alert) {
             if (r.band[0] && strcmp(r.band, "-") && r.freq > 0.001) {
                 char rb[64]; snprintf(rb, sizeof rb, "RADAR %s %.3f GHz (scanning)", r.band, r.freq);
-                lv_label_set_text(side_row[0], rb);
-                lv_obj_set_style_text_color(side_row[0], C_OK, 0);
+                ui_text(side_row[0], rb);
+                ui_text_color(side_row[0], C_OK);
             } else {
-                lv_label_set_text(side_row[0], "nothing reported ahead");
-                lv_obj_set_style_text_color(side_row[0], C_MUTED, 0);
+                ui_text(side_row[0], "nothing reported ahead");
+                ui_text_color(side_row[0], C_MUTED);
             }
         } else {
-            lv_label_set_text(side_row[i], "");
+            ui_text(side_row[i], "");
         }
     }
     ui_mark_dirty();
@@ -482,7 +484,7 @@ void view_gps_build(lv_obj_t *c)
     side_cap = ui_caption(side, "WHERE TO?"); lv_obj_align(side_cap, LV_ALIGN_TOP_LEFT, 0, 496);
     side_ta = lv_textarea_create(side); lv_obj_set_size(side_ta, SIDE_W - 24, 42); lv_obj_align(side_ta, LV_ALIGN_TOP_LEFT, 0, 516);
     lv_textarea_set_one_line(side_ta, 1); lv_textarea_set_placeholder_text(side_ta, "place or address");
-    lv_obj_set_style_bg_color(side_ta, C_BG2, 0); lv_obj_set_style_text_color(side_ta, C_FG, 0); lv_obj_set_style_border_color(side_ta, C_LINE2, 0);
+    lv_obj_set_style_bg_color(side_ta, C_BG2, 0); ui_text_color(side_ta, C_FG); lv_obj_set_style_border_color(side_ta, C_LINE2, 0);
     lv_obj_set_style_text_font(side_ta, F_SM, 0); ui_keyboard_attach(side_ta); lv_obj_add_event_cb(side_ta, side_ta_ev, LV_EVENT_ALL, NULL);
     side_go = ui_button(side, "GO", (SIDE_W - 24) / 2 - 4, 44, C_OK); lv_obj_align(side_go, LV_ALIGN_TOP_LEFT, 0, 566); lv_obj_add_event_cb(side_go, side_go_cb, LV_EVENT_CLICKED, NULL);
     side_stop = ui_button(side, "STOP", (SIDE_W - 24) / 2 - 4, 44, C_ALERT); lv_obj_align(side_stop, LV_ALIGN_TOP_LEFT, (SIDE_W - 24) / 2 + 4, 566); lv_obj_add_event_cb(side_stop, stop_cb, LV_EVENT_CLICKED, NULL);
@@ -536,7 +538,7 @@ void view_gps_build(lv_obj_t *c)
     nav_rem = ui_label(M, "", F_XS, C_MUTED); lv_obj_align(nav_rem, LV_ALIGN_TOP_LEFT, 0, 502);
     nav_ta = lv_textarea_create(M); lv_obj_set_size(nav_ta, 300, 38); lv_obj_align(nav_ta, LV_ALIGN_TOP_LEFT, 0, 524);
     lv_textarea_set_one_line(nav_ta, 1); lv_textarea_set_placeholder_text(nav_ta, "place or address");
-    lv_obj_set_style_bg_color(nav_ta, C_BG2, 0); lv_obj_set_style_text_color(nav_ta, C_FG, 0); lv_obj_set_style_border_color(nav_ta, C_LINE2, 0);
+    lv_obj_set_style_bg_color(nav_ta, C_BG2, 0); ui_text_color(nav_ta, C_FG); lv_obj_set_style_border_color(nav_ta, C_LINE2, 0);
     lv_obj_set_style_text_font(nav_ta, F_SM, 0); ui_keyboard_attach(nav_ta);
     btn_go = ui_button(M, "GO", 70, 38, C_OK); lv_obj_align(btn_go, LV_ALIGN_TOP_LEFT, 308, 524); lv_obj_add_event_cb(btn_go, go_cb, LV_EVENT_CLICKED, NULL);
     btn_stop = ui_button(M, "STOP", 76, 38, C_ALERT); lv_obj_align(btn_stop, LV_ALIGN_TOP_LEFT, 384, 524); lv_obj_add_event_cb(btn_stop, stop_cb, LV_EVENT_CLICKED, NULL);
@@ -560,9 +562,9 @@ void view_gps_build(lv_obj_t *c)
         src_row[i][1] = ui_label(R, "", F_XS, C_MUTED); lv_obj_align(src_row[i][1], LV_ALIGN_TOP_LEFT, 0, 44 + i * 46);
         lv_obj_add_flag(src_row[i][0], LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(src_row[i][1], LV_OBJ_FLAG_HIDDEN);
     }
-    lv_label_set_text(src_row[0][0], "waiting for a position source"); lv_obj_clear_flag(src_row[0][0], LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_text_color(src_row[0][0], C_MUTED, 0);
-    lv_label_set_text(src_row[0][1], "cyberdeck: deck_agent.py publishes its receivers  ·  phone: DeckD > BIMO display > GPS");
+    ui_text(src_row[0][0], "waiting for a position source"); lv_obj_clear_flag(src_row[0][0], LV_OBJ_FLAG_HIDDEN);
+    ui_text_color(src_row[0][0], C_MUTED);
+    ui_text(src_row[0][1], "cyberdeck: deck_agent.py publishes its receivers  ·  phone: DeckD > BIMO display > GPS");
     lv_obj_clear_flag(src_row[0][1], LV_OBJ_FLAG_HIDDEN); lv_obj_set_width(src_row[0][1], 440); lv_label_set_long_mode(src_row[0][1], LV_LABEL_LONG_WRAP);
 
     t = ui_caption(R, "USE"); lv_obj_align(t, LV_ALIGN_TOP_LEFT, 0, 330);
@@ -590,69 +592,69 @@ static void paint(void)
     gps_fix_t g; int st = hub_gps_best(&g, prefer_name());
     uint32_t now = tick_ms(); char b[128], ag[16];
     if (st < 0) {
-        lv_label_set_text(lbl_state, "NO POSITION SOURCE"); lv_obj_set_style_text_color(lbl_state, C_MUTED, 0);
-        lv_label_set_text(lbl_speed, "--"); lv_label_set_text(lbl_hdg, "--"); lv_label_set_text(lbl_lat, "--"); lv_label_set_text(lbl_lon, "--");
-        lv_label_set_text(lbl_alt, "--"); lv_label_set_text(lbl_utc, "--"); lv_label_set_text(lbl_src, "--"); lv_label_set_text(rose_deg, "--");
-        lv_label_set_text(pill_fix, "NO SOURCE"); lv_obj_set_style_text_color(pill_fix, C_MUTED, 0); lv_obj_set_style_border_color(pill_fix, C_DIM, 0); lv_label_set_text(lbl_fix_sub, "");
+        ui_text(lbl_state, "NO POSITION SOURCE"); ui_text_color(lbl_state, C_MUTED);
+        ui_text(lbl_speed, "--"); ui_text(lbl_hdg, "--"); ui_text(lbl_lat, "--"); ui_text(lbl_lon, "--");
+        ui_text(lbl_alt, "--"); ui_text(lbl_utc, "--"); ui_text(lbl_src, "--"); ui_text(rose_deg, "--");
+        ui_text(pill_fix, "NO SOURCE"); ui_text_color(pill_fix, C_MUTED); ui_border_color(pill_fix, C_DIM); ui_text(lbl_fix_sub, "");
         set_needle(0, 0);
     } else {
         int live = st == 1;
-        lv_label_set_text(lbl_state, live ? "LIVE" : g.fix > 0 ? "STALE" : "NO FIX");
-        lv_obj_set_style_text_color(lbl_state, live ? C_OK : g.fix > 0 ? C_WARN : C_ALERT, 0);
-        if (live) lv_label_set_text_fmt(lbl_speed, "%d", (int)(g.mph + 0.5)); else lv_label_set_text(lbl_speed, "--");
-        lv_obj_set_style_text_color(lbl_speed, live ? C_FG : C_MUTED, 0);
+        ui_text(lbl_state, live ? "LIVE" : g.fix > 0 ? "STALE" : "NO FIX");
+        ui_text_color(lbl_state, live ? C_OK : g.fix > 0 ? C_WARN : C_ALERT);
+        if (live) ui_textf(lbl_speed, "%d", (int)(g.mph + 0.5)); else ui_text(lbl_speed, "--");
+        ui_text_color(lbl_speed, live ? C_FG : C_MUTED);
         double hd = g.has_hdg ? g.hdg : g.course; int has = g.has_hdg || g.course >= 0;
         if (has && live) {
-            lv_label_set_text_fmt(lbl_hdg, "%03d\xC2\xB0  %s", (int)(hd + 0.5) % 360, cardinal(hd));
-            lv_label_set_text(lbl_hdg_sub, g.has_hdg ? "compass heading" : "course over ground (from motion)");
-            lv_label_set_text_fmt(rose_deg, "%03d\xC2\xB0", (int)(hd + 0.5) % 360);
-        } else { lv_label_set_text(lbl_hdg, "--"); lv_label_set_text(lbl_hdg_sub, ""); lv_label_set_text(rose_deg, "--"); }
+            ui_textf(lbl_hdg, "%03d\xC2\xB0  %s", (int)(hd + 0.5) % 360, cardinal(hd));
+            ui_text(lbl_hdg_sub, g.has_hdg ? "compass heading" : "course over ground (from motion)");
+            ui_textf(rose_deg, "%03d\xC2\xB0", (int)(hd + 0.5) % 360);
+        } else { ui_text(lbl_hdg, "--"); ui_text(lbl_hdg_sub, ""); ui_text(rose_deg, "--"); }
         set_needle(hd, has && live);
         if (g.fix > 0) {
-            snprintf(b, sizeof b, "%.5f%s", fabs(g.lat), g.lat < 0 ? " S" : " N"); lv_label_set_text(lbl_lat, b);   /* libc: LVGL's own fmt has no %f */
-            snprintf(b, sizeof b, "%.5f%s", fabs(g.lon), g.lon < 0 ? " W" : " E"); lv_label_set_text(lbl_lon, b);
-            if (g.has_alt) lv_label_set_text_fmt(lbl_alt, "%d ft", (int)(g.alt_m * 3.28084 + 0.5)); else lv_label_set_text(lbl_alt, "--");
-        } else { lv_label_set_text(lbl_lat, "--"); lv_label_set_text(lbl_lon, "--"); lv_label_set_text(lbl_alt, "--"); }
+            snprintf(b, sizeof b, "%.5f%s", fabs(g.lat), g.lat < 0 ? " S" : " N"); ui_text(lbl_lat, b);   /* libc: LVGL's own fmt has no %f */
+            snprintf(b, sizeof b, "%.5f%s", fabs(g.lon), g.lon < 0 ? " W" : " E"); ui_text(lbl_lon, b);
+            if (g.has_alt) ui_textf(lbl_alt, "%d ft", (int)(g.alt_m * 3.28084 + 0.5)); else ui_text(lbl_alt, "--");
+        } else { ui_text(lbl_lat, "--"); ui_text(lbl_lon, "--"); ui_text(lbl_alt, "--"); }
         const char *fx = g.fix >= 3 ? "3D FIX" : g.fix == 2 ? "DGPS FIX" : g.fix == 1 ? "FIX" : "NO FIX";
-        lv_label_set_text(pill_fix, live ? fx : g.fix > 0 ? "STALE" : "NO FIX");
-        { lv_color_t pc = live ? C_OK : g.fix > 0 ? C_WARN : C_ALERT; lv_obj_set_style_text_color(pill_fix, pc, 0); lv_obj_set_style_border_color(pill_fix, pc, 0); }
+        ui_text(pill_fix, live ? fx : g.fix > 0 ? "STALE" : "NO FIX");
+        { lv_color_t pc = live ? C_OK : g.fix > 0 ? C_WARN : C_ALERT; ui_text_color(pill_fix, pc); ui_border_color(pill_fix, pc); }
         int o = snprintf(b, sizeof b, "%d", g.sats); if (g.vis) o += snprintf(b + o, sizeof b - o, " / %d", g.vis); o += snprintf(b + o, sizeof b - o, " sats");
         if (g.hdop > 0) o += snprintf(b + o, sizeof b - o, "  ·  HDOP %.1f", g.hdop);
         if (g.acc_m > 0) o += snprintf(b + o, sizeof b - o, "  ·  \xC2\xB1%d m", (int)(g.acc_m + 0.5));
-        lv_label_set_text(lbl_fix_sub, b);
-        lv_label_set_text(lbl_utc, g.utc[0] ? g.utc : "--");
+        ui_text(lbl_fix_sub, b);
+        ui_text(lbl_utc, g.utc[0] ? g.utc : "--");
         snprintf(b, sizeof b, "%s  (%s%s%s)\n%s ago", g.src, g.node, g.recv[0] ? " · " : "", g.recv, fmt_age(now - g.ms, ag, sizeof ag));
-        lv_label_set_text(lbl_src, b);
+        ui_text(lbl_src, b);
     }
     snprintf(b, sizeof b, "max %d  ·  avg %d  ·  moving %u:%02u", max_mph, speed_n ? (int)(speed_sum / speed_n + 0.5) : 0, moving_s / 3600, (moving_s / 60) % 60);
-    lv_label_set_text(lbl_speed_sub, b);
-    lv_label_set_text_fmt(lbl_trip, "%d.%d mi", (int)(trip_m / 1609.344), (int)(trip_m / 160.9344) % 10);
-    lv_label_set_text_fmt(lbl_trip_sub, "%d.%02d km  ·  since boot or RESET", (int)(trip_m / 1000), (int)(trip_m / 10) % 100);
+    ui_text(lbl_speed_sub, b);
+    ui_textf(lbl_trip, "%d.%d mi", (int)(trip_m / 1609.344), (int)(trip_m / 160.9344) % 10);
+    ui_textf(lbl_trip_sub, "%d.%02d km  ·  since boot or RESET", (int)(trip_m / 1000), (int)(trip_m / 10) % 100);
 
     nav_t nv; hub_nav(&nv);
     voice_ui_sync(&nv);
     if (map_mode) {
         if (nv.active) {
-            lv_label_set_text_fmt(map_nav_step, "%s  %s", nv.dist[0] ? nv.dist : "", nv.step[0] && strcmp(nv.step, "--") ? nv.step : "waiting for a fix");
-            lv_label_set_text_fmt(map_nav_sub, "to %s  ·  %s left  ·  ETA %s", nv.dest, nv.remaining, nv.eta);
+            ui_textf(map_nav_step, "%s  %s", nv.dist[0] ? nv.dist : "", nv.step[0] && strcmp(nv.step, "--") ? nv.step : "waiting for a fix");
+            ui_textf(map_nav_sub, "to %s  ·  %s left  ·  ETA %s", nv.dest, nv.remaining, nv.eta);
             if (map_mode && g_cfg.gps_full) lv_obj_add_flag(map_nav, LV_OBJ_FLAG_HIDDEN); else { lv_obj_clear_flag(map_nav, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(map_nav); }
         } else lv_obj_add_flag(map_nav, LV_OBJ_FLAG_HIDDEN);
         return;
     }
     if (nv.active) {
-        lv_label_set_text_fmt(nav_dest, "to %s", nv.dest); lv_obj_set_style_text_color(nav_dest, C_FG2, 0);
-        lv_label_set_text(nav_step, nv.step[0] ? nv.step : "--");
-        lv_label_set_text_fmt(nav_dist, "in %s", nv.dist[0] ? nv.dist : "--");
-        lv_label_set_text_fmt(nav_rem, "%s remaining  ·  ETA %s  ·  %s", nv.remaining, nv.eta, nv.status);
+        ui_textf(nav_dest, "to %s", nv.dest); ui_text_color(nav_dest, C_FG2);
+        ui_text(nav_step, nv.step[0] ? nv.step : "--");
+        ui_textf(nav_dist, "in %s", nv.dist[0] ? nv.dist : "--");
+        ui_textf(nav_rem, "%s remaining  ·  ETA %s  ·  %s", nv.remaining, nv.eta, nv.status);
     } else {
-        lv_label_set_text(nav_dest, nv.where[0] ? nv.where : "not navigating"); lv_obj_set_style_text_color(nav_dest, C_MUTED, 0);
-        lv_label_set_text(nav_step, ""); lv_label_set_text(nav_dist, ""); lv_label_set_text(nav_rem, nv.status[0] ? nv.status : "");
+        ui_text(nav_dest, nv.where[0] ? nv.where : "not navigating"); ui_text_color(nav_dest, C_MUTED);
+        ui_text(nav_step, ""); ui_text(nav_dist, ""); ui_text(nav_rem, nv.status[0] ? nv.status : "");
     }
     radar_t r; hub_radar(&r);
     if (r.limit) {
-        lv_label_set_text_fmt(lbl_limit, "%d", r.limit);
-        int sp = gps_speed_mph(); lv_obj_set_style_text_color(lbl_limit, (sp > r.limit + 5) ? C_ALERT : C_FG2, 0);
-    } else lv_label_set_text(lbl_limit, "--");
+        ui_textf(lbl_limit, "%d", r.limit);
+        int sp = gps_speed_mph(); ui_text_color(lbl_limit, (sp > r.limit + 5) ? C_ALERT : C_FG2);
+    } else ui_text(lbl_limit, "--");
 
     /* the source list */
     gps_fix_t all[HUB_MAX_GPS]; int n = hub_gps_all(all, HUB_MAX_GPS);
@@ -662,15 +664,15 @@ static void paint(void)
         lv_obj_clear_flag(src_row[i][0], LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(src_row[i][1], LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_width(src_row[i][1], LV_SIZE_CONTENT); lv_label_set_long_mode(src_row[i][1], LV_LABEL_LONG_CLIP);
         snprintf(b, sizeof b, "%s  %s%s%s%s", s->src, s->node, s->recv[0] ? "  ·  " : "", s->recv, (st >= 0 && !strcmp(s->src, g.src) && !strcmp(s->node, g.node)) ? "   <" : "");
-        lv_label_set_text(src_row[i][0], b); lv_obj_set_style_text_color(src_row[i][0], live ? C_OK : s->fix > 0 ? C_WARN : C_FG2, 0);
+        ui_text(src_row[i][0], b); ui_text_color(src_row[i][0], live ? C_OK : s->fix > 0 ? C_WARN : C_FG2);
         if (s->fix > 0) snprintf(b, sizeof b, "%s  ·  %d sats  ·  %d mph  ·  %s ago", live ? "fix" : "stale fix", s->sats, (int)(s->mph + 0.5), fmt_age(now - s->ms, ag, sizeof ag));
         else snprintf(b, sizeof b, "no fix  ·  %d/%d sats  ·  %s ago", s->sats, s->vis, fmt_age(now - s->ms, ag, sizeof ag));
-        lv_label_set_text(src_row[i][1], b);
+        ui_text(src_row[i][1], b);
     }
     sd_status_t sd; sd_status(&sd);
-    if (!g_cfg.gps_log) lv_label_set_text(lbl_log, "off  ·  /mnt/sd/bimo/gps/YYYYMMDD.csv\nutc,src,fix,sats,lat,lon,alt_m,mph,hdg,hdop");
-    else if (!sd.mounted) lv_label_set_text(lbl_log, "no SD card mounted");
-    else lv_label_set_text_fmt(lbl_log, "%s\n%u rows this boot", log_path[0] ? log_path + 13 : "waiting for a fix", log_rows);
+    if (!g_cfg.gps_log) ui_text(lbl_log, "off  ·  /mnt/sd/bimo/gps/YYYYMMDD.csv\nutc,src,fix,sats,lat,lon,alt_m,mph,hdg,hdop");
+    else if (!sd.mounted) ui_text(lbl_log, "no SD card mounted");
+    else ui_textf(lbl_log, "%s\n%u rows this boot", log_path[0] ? log_path + 13 : "waiting for a fix", log_rows);
 }
 
 /* the deck's map stream onto the map canvas: from the view tick and from ui.c's 8 ms frame timer (see view_mirror_frame) */
@@ -726,14 +728,10 @@ void view_gps_slow(void)
         if (!sd.mounted) return;
         time_t t = time(NULL); struct tm tm; gmtime_r(&t, &tm);
         char path[64]; snprintf(path, sizeof path, "/mnt/sd/bimo/gps/%04d%02d%02d.csv", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
-        mkdir("/mnt/sd/bimo", 0777); mkdir("/mnt/sd/bimo/gps", 0777);
-        int fresh = !file_exists(path);
-        FILE *f = fopen(path, "a");
-        if (!f) return;
-        if (fresh) fputs("utc,src,fix,sats,lat,lon,alt_m,mph,hdg,hdop\n", f);
         char utc[12]; if (g.utc[0]) strncpy(utc, g.utc, 11), utc[11] = 0; else snprintf(utc, sizeof utc, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
-        fprintf(f, "%s,%s,%d,%d,%.6f,%.6f,%.1f,%.1f,%.1f,%.1f\n", utc, g.src, g.fix, g.sats, g.lat, g.lon, g.has_alt ? g.alt_m : 0.0, g.mph, g.has_hdg ? g.hdg : g.course, g.hdop);
-        fclose(f);
-        strncpy(log_path, path, sizeof log_path - 1); log_rows++;
+        char line[200];
+        snprintf(line, sizeof line, "%s,%s,%d,%d,%.6f,%.6f,%.1f,%.1f,%.1f,%.1f", utc, g.src, g.fix, g.sats, g.lat, g.lon, g.has_alt ? g.alt_m : 0.0, g.mph, g.has_hdg ? g.hdg : g.course, g.hdop);
+        /* written by the card thread (sdcard.c): this runs on the UI thread, where a slow card would stall the map */
+        if (sd_append(path, "utc,src,fix,sats,lat,lon,alt_m,mph,hdg,hdop", line) == 0) { strncpy(log_path, path, sizeof log_path - 1); log_rows++; }
     }
 }

@@ -56,6 +56,8 @@ void view_hub_tick(void);
 void view_system_build(lv_obj_t *c);   void view_system_tick(void); void view_system_slow(void);
 
 /* shell services */
+void ui_frame_poll(void);              /* main loop, every pass: put a new mirror / map / camera frame on screen */
+void ui_cam_hold(int ms);              /* keep both cameras live for ms from now, whatever view is shown (snapshot, a recorder) */
 void ui_fullscreen(int on);            /* 1 = hide rail + top bar (mirror / cams); 2 = hide the top bar only, rail full height (GPS map) */
 int  ui_is_fullscreen(void);
 int  ui_overlay_visible(void);
@@ -69,6 +71,11 @@ void ui_snapshot(int rear);            /* camera frame -> /mnt/sd/bimo/snapshots
 void cams_takeover_check(void);        /* view_cams.c: rear AV signal -> fullscreen rear */
 
 /* helpers */
+void ui_text(lv_obj_t *label, const char *txt);                 /* lv_label_set_text, skipped when the text is unchanged */
+void ui_textf(lv_obj_t *label, const char *fmt, ...) __attribute__((format(printf, 2, 3)));   /* same, formatted with libc (so %f works) */
+void ui_text_color(lv_obj_t *o, lv_color_t c);                  /* local main-part colours, skipped when already set to c */
+void ui_border_color(lv_obj_t *o, lv_color_t c);
+void ui_bg_color(lv_obj_t *o, lv_color_t c);
 const char *fmt_uptime(uint32_t s, char *b, int n);
 const char *fmt_age(uint32_t ms_ago, char *b, int n);
 lv_color_t  color_by_name(const char *n, lv_color_t def);
