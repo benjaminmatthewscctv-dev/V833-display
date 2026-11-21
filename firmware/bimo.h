@@ -106,10 +106,12 @@ typedef struct {
     int   vdec;             /* 1 = use the video engine + G2D for mirror/map frames when the helper is on the card (default) */
     int   jack_hunt;        /* 1 = log every input event / GPIO change while looking for a 3.5 mm plug signal (diagnostics) */
     int   audio_out;        /* stream/tone output: 0 = speaker + car line-out, 1 = speaker only, 2 = line-out only */
+    int   volume;           /* 0..100 master output volume */
     char  update_key[48];   /* shared secret for wireless updates on PORT_UPDATE (empty = updates disabled) */
     int   gps_full;         /* GPS view MAP mode: 1 = the map fills the whole screen (rail + top bar hidden), 0 = beside the readout */
     cam_params_t cam[2];    /* 0 front, 1 rear */
 } bimo_cfg_t;
+int disp_g2d_blit_rbuf(unsigned long long src_iommu, int sw, int sh, int dx, int dy);
 int touch_set_sensitivity(int hi);                 /* main.c: rewrites the GT911 thresholds; 0 ok */
 int touch_sensitivity_levels(int *touch_level, int *leave_level);
 extern bimo_cfg_t g_cfg;

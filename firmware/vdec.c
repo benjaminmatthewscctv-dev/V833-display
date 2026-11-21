@@ -190,7 +190,7 @@ static int decode_common(int type, int flags, const uint8_t *jpg, size_t n, uint
             ybase = (unsigned int)cp_src.iommu; cbase = ybase + ylen; copy_ms = tick_ms() - tc; copies++;
         }
     }
-    /* the picture size is nWidth x nHeight; the crop rectangle only ever removes MJPEG's 16-px padding, and the decoder
+    /* the picture size is nWidth x nHeight; the crop rectangle only ever removes MJPEG's 16-px padding, and the decode
      * leaves stale crop values behind after a resolution change (a 960x640 crop on a 1136x720 stream was seen) */
     int pw = (int)(pm.right - pm.left), ph = (int)(pm.bottom - pm.top);
     int crop_ok = pm.left == 0 && pm.top == 0 && pw > 0 && ph > 0 && pw <= (int)pm.w && ph <= (int)pm.h && (int)pm.w - pw < 16 && (int)pm.h - ph < 16;
@@ -222,9 +222,30 @@ static int decode_common(int type, int flags, const uint8_t *jpg, size_t n, uint
     b.dst.format = G2D_FMT_ARGB8888; b.dst.use_phy_addr = 1; b.dst.laddr[0] = (unsigned int)dst_iommu;
     b.dst.width = dw; b.dst.height = dh;
     b.dst.clip_rect.x = cx; b.dst.clip_rect.y = cy; b.dst.clip_rect.w = cw; b.dst.clip_rect.h = ch;
-    /* write back + drop any CPU cache lines of the destination first (left by software frames / letterbox fills):
-     * a flush after the blit would otherwise push those stale lines over what the engine wrote (seen as a garbled top band) */
-    disp_ion_flush(dst, (unsigned long)dw * dh * 4);
+    /* Track letterbox geometry per destination ION buffer so we only memset + cache-flush
+     * when the source/canvas geometry changes or an LVGL CPU overlay is visible. */
+    static struct { unsigned long long iommu; int dw, dh, cx, cy, cw, ch; } lb_state[4];
+    int slot = -1;
+    for (int i = 0; i < 4; i++) {
+        if (lb_state[i].iommu == dst_iommu) { slot = i; break; }
+        if (slot < 0 && lb_state[i].iommu == 0) slot = i;
+    }
+    if (slot < 0) slot = 0;
+    int geom_changed = (lb_state[slot].iommu != dst_iommu || lb_state[slot].dw != dw || lb_state[slot].dh != dh ||
+                        lb_state[slot].cx != cx || lb_state[slot].cy != cy || lb_state[slot].cw != cw || lb_state[slot].ch != ch);
+    if (geom_changed) {
+        if (cx > 0 || cy > 0 || cw < dw || ch < dh) {           /* letterbox bars (fit mode) */
+            for (int y = 0; y < dh; y++) {
+                if (y < cy || y >= cy + ch) { memset(dst + (size_t)y * dw, 0, (size_t)dw * 4); continue; }
+                if (cx > 0) memset(dst + (size_t)y * dw, 0, (size_t)cx * 4);
+                if (cx + cw < dw) memset(dst + (size_t)y * dw + cx + cw, 0, (size_t)(dw - cx - cw) * 4);
+            }
+        }
+        disp_ion_flush(dst, (unsigned long)dw * dh * 4);
+        lb_state[slot].iommu = dst_iommu;
+        lb_state[slot].dw = dw; lb_state[slot].dh = dh;
+        lb_state[slot].cx = cx; lb_state[slot].cy = cy; lb_state[slot].cw = cw; lb_state[slot].ch = ch;
+    }
     if (g_cfg.vdec_settle > 0) usleep(g_cfg.vdec_settle * 1000);
     uint32_t t1 = tick_ms();
     disp_g2d_lock(); int r = ioctl(disp_g2d_fd(), G2D_CMD_BITBLT_H, (unsigned long)&b); int g2d_errno = errno; disp_g2d_unlock();
@@ -242,9 +263,12 @@ static int decode_common(int type, int flags, const uint8_t *jpg, size_t n, uint
     }
     if (imported) disp_ion_unimport(src_iommu, pfd);
     if (pfd >= 0) close(pfd);
-    /* give the buffer back to the decoder */
-    uint32_t id = pm.bufId; hdr_t rl = { MAGIC, T_RELEASE, 4 };
-    send_all(sfd, &rl, sizeof rl); send_all(sfd, &id, 4);
+    /* give the buffer back to the decoder (unless already released in helper for untiled H.264 linbuf) */
+    uint32_t id = pm.bufId;
+    if ((id & 0xFFFF0000u) != 0xFFFF0000u) {
+        hdr_t rl = { MAGIC, T_RELEASE, 4 };
+        send_all(sfd, &rl, sizeof rl); send_all(sfd, &id, 4);
+    }
     if (r != 0) {
         snprintf(last_err, sizeof last_err, "g2d %d fmt 0x%x (src %s)", g2d_errno, b.src.format, imported ? "imported" : "helper addr"); fails++;
         if (++streak >= 3) {                     /* three in a row: software path for 30 s; after 5 such cycles, until restart */
@@ -254,14 +278,8 @@ static int decode_common(int type, int flags, const uint8_t *jpg, size_t n, uint
         pthread_mutex_unlock(&mx); return -1;
     }
     streak = 0;
-    disp_ion_flush(dst, (unsigned long)dw * dh * 4);         /* G2D wrote through the IOMMU: drop the CPU's stale cache lines */
-    if (cx > 0 || cy > 0 || cw < dw || ch < dh) {           /* letterbox bars (fit mode) */
-        for (int y = 0; y < dh; y++) {
-            if (y < cy || y >= cy + ch) { memset(dst + (size_t)y * dw, 0, (size_t)dw * 4); continue; }
-            if (cx > 0) memset(dst + (size_t)y * dw, 0, (size_t)cx * 4);
-            if (cx + cw < dw) memset(dst + (size_t)y * dw + cx + cw, 0, (size_t)(dw - cx - cw) * 4);
-        }
-    }
+    extern int ui_overlay_visible(void);
+    if (ui_overlay_visible()) disp_ion_flush(dst, (unsigned long)dw * dh * 4);
     *x0 = cx; *y0 = cy; *iw = cw; *ih = ch;
     frames++; last_ms = tick_ms() - t0;
     pthread_mutex_unlock(&mx);

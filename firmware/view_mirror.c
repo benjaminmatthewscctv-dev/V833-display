@@ -265,9 +265,8 @@ void view_mirror_frame(void)
     if (b && seq != seen_seq) {
         seen_seq = seq;
         img_x0 = x0; img_y0 = y0; img_w = iw; img_h = ih;
-        lv_canvas_set_buffer(cv, b, cur_w, cur_h, LV_COLOR_FORMAT_XRGB8888);
-        lv_obj_invalidate(cv);
-        ui_mark_dirty();
+        unsigned long long iommu = mirror_frame_iommu();
+        int fast = ui_canvas_update_fast(cv, b, iommu, cur_w, cur_h);
         static uint32_t last_stats = 0;
         if (tick_ms() - last_stats > 500) {
             last_stats = tick_ms();
@@ -279,5 +278,11 @@ void view_mirror_frame(void)
                     s[i].framed ? (s[i].touch ? "touch ok" : "framed") : "mjpeg");
             }
         }
+        if (fast) {
+            if (stats && !lv_obj_has_flag(stats, LV_OBJ_FLAG_HIDDEN)) lv_obj_invalidate(stats);
+            if (navbar && !lv_obj_has_flag(navbar, LV_OBJ_FLAG_HIDDEN)) lv_obj_invalidate(navbar);
+            if (exit_full && !lv_obj_has_flag(exit_full, LV_OBJ_FLAG_HIDDEN)) lv_obj_invalidate(exit_full);
+        }
+        lv_refr_now(NULL);
     }
 }

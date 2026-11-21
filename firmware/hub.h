@@ -91,6 +91,8 @@ typedef struct {
 typedef struct {
     int  active;
     char status[16], dest[48], step[72], dist[16], remaining[16], eta[16], where[64];
+    int  vvol, vmute;
+    char vmode[20];
     uint32_t ms;
 } nav_t;
 

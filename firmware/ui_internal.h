@@ -58,6 +58,8 @@ void view_system_build(lv_obj_t *c);   void view_system_tick(void); void view_sy
 /* shell services */
 void ui_fullscreen(int on);            /* 1 = hide rail + top bar (mirror / cams); 2 = hide the top bar only, rail full height (GPS map) */
 int  ui_is_fullscreen(void);
+int  ui_overlay_visible(void);
+int  ui_canvas_update_fast(lv_obj_t *cv, void *buf, unsigned long long iommu, int w, int h);
 int  cam_has_signal(cam_t *c);
 void cam_blit_fit(const uint32_t *src, int sw, int sh, uint32_t *dst, int dw, int dh);
 void ui_keyboard_attach(lv_obj_t *textarea);   /* on-screen keyboard for a textarea */

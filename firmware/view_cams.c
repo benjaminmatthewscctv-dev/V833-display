@@ -152,7 +152,7 @@ static void update_one(cam_t *cam, lv_obj_t *cv, uint32_t *buf, uint32_t *seq, i
         if (f && s != *seq) {
             *seq = s; int sw, sh; cam_size(cam, &sw, &sh);
             cam_blit_fit(f, sw, sh, buf, w, h);
-            lv_obj_invalidate(cv); ui_mark_dirty();
+            lv_obj_invalidate(cv); lv_refr_now(NULL);
             if (slot == 2) fps_cnt++;
         }
     }

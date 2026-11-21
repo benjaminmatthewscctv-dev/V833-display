@@ -131,7 +131,10 @@ static int ion_disp_init(void)
     g_ionfd = ion; g_cedarfd = cedar;
     unsigned long len = (unsigned long)PW * PH * 4;
     for (int i = 0; i < 2; i++) { int r = ion_alloc_one(ion, cedar, len, &g_ion[i], &g_iommu[i]); if (r) return r; }
-    if (ion_alloc_one(ion, cedar, len, &g_rbuf, &g_rbuf_iommu) == 0) g_g2dfd = open("/dev/g2d", O_RDWR | O_CLOEXEC);
+    if (ion_alloc_one(ion, cedar, len, &g_rbuf, &g_rbuf_iommu) == 0) {
+        ion_flush(g_rbuf, len);
+        g_g2dfd = open("/dev/g2d", O_RDWR | O_CLOEXEC);
+    }
     g_dispfd = open("/dev/disp", O_RDWR | O_CLOEXEC);
     return g_dispfd < 0 ? -6 : 0;
 }
@@ -250,9 +253,55 @@ static int g2d_rotate(unsigned int src_addr, unsigned int dst_addr)
     pthread_mutex_lock(&g_g2dmx); int r = ioctl(g_g2dfd, G2D_CMD_BITBLT_H, (unsigned long)&b); pthread_mutex_unlock(&g_g2dmx);
     return r;
 }
+#define MAX_DIRTY_SPANS 12
+static struct { int y1, y2; } g_dirty_spans[MAX_DIRTY_SPANS];
+static int g_ndirty = 0;
+static void flush_dirty_rows(void)
+{
+    if (g_ndirty > 0 && g_rbuf && g_ionfd >= 0) {
+        for (int i = 0; i < g_ndirty; i++) {
+            int y1 = g_dirty_spans[i].y1 < 0 ? 0 : g_dirty_spans[i].y1;
+            int y2 = g_dirty_spans[i].y2 >= LH ? LH - 1 : g_dirty_spans[i].y2;
+            if (y2 >= y1) ion_flush(g_rbuf + (size_t)y1 * LW, (unsigned long)(y2 - y1 + 1) * LW * 4);
+        }
+    }
+    g_ndirty = 0;
+}
+int disp_g2d_blit_rbuf(unsigned long long src_iommu, int sw, int sh, int dx, int dy)
+{
+    if (g_g2dfd < 0 || !g_rbuf_iommu || !src_iommu) return -1;
+    if (dx < 0 || dy < 0 || sw <= 0 || sh <= 0 || dx + sw > LW || dy + sh > LH) return -1;
+    flush_dirty_rows();
+    g2d_blt_t b; memset(&b, 0, sizeof b);
+    b.flag_h = 0;
+    b.src.format = 0; b.src.use_phy_addr = 1; b.src.laddr[0] = (unsigned int)src_iommu;
+    b.src.width = sw; b.src.height = sh; b.src.clip_rect.w = sw; b.src.clip_rect.h = sh;
+    b.dst.format = 0; b.dst.use_phy_addr = 1; b.dst.laddr[0] = (unsigned int)g_rbuf_iommu;
+    b.dst.width = LW; b.dst.height = LH;
+    b.dst.clip_rect.x = dx; b.dst.clip_rect.y = dy; b.dst.clip_rect.w = sw; b.dst.clip_rect.h = sh;
+    pthread_mutex_lock(&g_g2dmx); int r = ioctl(g_g2dfd, G2D_CMD_BITBLT_H, (unsigned long)&b); pthread_mutex_unlock(&g_g2dmx);
+    if (r == 0) g_dirty = 1;
+    return r;
+}
 static void flush_cb(lv_display_t *d, const lv_area_t *area, uint8_t *px)
 {
-    (void)area; (void)px;
+    (void)px;
+    if (area) {
+        int y1 = area->y1, y2 = area->y2;
+        if (g_ndirty > 0 && y1 <= g_dirty_spans[g_ndirty - 1].y2 + 16 && y2 >= g_dirty_spans[g_ndirty - 1].y1 - 16) {
+            if (y1 < g_dirty_spans[g_ndirty - 1].y1) g_dirty_spans[g_ndirty - 1].y1 = y1;
+            if (y2 > g_dirty_spans[g_ndirty - 1].y2) g_dirty_spans[g_ndirty - 1].y2 = y2;
+        } else if (g_ndirty < MAX_DIRTY_SPANS) {
+            g_dirty_spans[g_ndirty].y1 = y1;
+            g_dirty_spans[g_ndirty].y2 = y2;
+            g_ndirty++;
+        } else {
+            if (y1 < g_dirty_spans[g_ndirty - 1].y1) g_dirty_spans[g_ndirty - 1].y1 = y1;
+            if (y2 > g_dirty_spans[g_ndirty - 1].y2) g_dirty_spans[g_ndirty - 1].y2 = y2;
+        }
+    } else {
+        g_dirty_spans[0].y1 = 0; g_dirty_spans[0].y2 = LH - 1; g_ndirty = 1;
+    }
     g_dirty = 1;
     lv_display_flush_ready(d);
 }
@@ -510,6 +559,7 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
 
 static void dump_ui(void)
 {
+    if (g_rbuf && g_ionfd >= 0) ion_flush(g_rbuf, (unsigned long)LW * LH * 4);
     FILE *f = fopen("/tmp/ui.bgra", "wb");
     if (f) {
         static uint32_t line[LW / 2];
@@ -522,6 +572,7 @@ static void dump_ui(void)
     }
     FILE *g = fopen("/tmp/ui_full.bgra", "wb");
     if (g) { fwrite(g_rbuf, 4, (size_t)LW * LH, g); fclose(g); }
+    if (g_rbuf && g_ionfd >= 0) ion_flush(g_rbuf, (unsigned long)LW * LH * 4);
 }
 
 int main(int argc, char **argv)
@@ -537,6 +588,7 @@ int main(int argc, char **argv)
     cfg_load();
     sd_init();
     audio_init();
+    audio_set_volume(g_cfg.volume);
     audio_stream_start();
     set_brightness(g_cfg.brightness);
 
@@ -586,7 +638,7 @@ int main(int argc, char **argv)
         if (g_dirty) {
             int back = g_cur ^ 1, done = 0;
             if (g_g2dfd >= 0) {
-                ion_flush(g_rbuf, (unsigned long)LW * LH * 4);
+                flush_dirty_rows();
                 done = (g2d_rotate((unsigned int)g_rbuf_iommu, (unsigned int)g_iommu[back]) == 0);
             }
             if (!done && g_ion[back]) rotate_full(g_rbuf, g_ion[back]);
@@ -601,7 +653,7 @@ int main(int argc, char **argv)
                  prof_lv_max, prof_loops ? prof_lv_sum / prof_loops : 0, prof_loops, prof_frames, prof_flip_max);
             prof_t0 = t1; prof_lv_max = prof_flip_max = prof_frames = prof_lv_sum = prof_loops = 0;
         }
-        if (idle > 16) idle = 16;
+        if (idle > 2) idle = 2;
         usleep(idle * 1000);
     }
     return 0;

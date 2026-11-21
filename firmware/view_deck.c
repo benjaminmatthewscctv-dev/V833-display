@@ -1,4 +1,4 @@
-/* view_deck.c - DECK: the home dashboard. Links, live front camera, rear
+/* view_deck.c - DECK: the home dashboard. Links, live front camera, rea
  * thumbnail, BIMO quick telemetry, system meters, radar status, event feed. */
 #include "ui_internal.h"
 #include <stdio.h>
@@ -156,7 +156,7 @@ static void update_cam(cam_t *cam, lv_obj_t *cv, uint32_t *buf, uint32_t *seq, i
             *seq = s;
             int sw, sh; cam_size(cam, &sw, &sh);
             cam_blit_fit(f, sw, sh, buf, w, h);
-            lv_obj_invalidate(cv); ui_mark_dirty();
+            lv_obj_invalidate(cv); lv_refr_now(NULL);
         }
     }
     if (was[slot] != sig) {
@@ -167,10 +167,58 @@ static void update_cam(cam_t *cam, lv_obj_t *cv, uint32_t *buf, uint32_t *seq, i
     }
 }
 
+static void update_deck_radar(int force)
+{
+    static uint32_t seen_r = 0;
+    radar_t r; hub_radar(&r);
+    if (!force && r.gen == seen_r) return;
+    seen_r = r.gen;
+    hub_client_t rn;
+    int has = hub_client_by_role("radar", &rn) == 0 || (r.band[0] && strcmp(r.band, "-"));
+    char b[96];
+    if (r.alert) {
+        if (!strcasecmp(r.band, "Laser")) snprintf(b, sizeof b, "LASER ALERT  ·  %s", r.dir);
+        else snprintf(b, sizeof b, "ALERT: %s  %.3f GHz  %s  [%d/9]", r.band, r.freq, r.dir, r.str);
+        lv_label_set_text(lbl_radar_state, b);
+        lv_obj_set_style_text_color(lbl_radar_state, (!strcasecmp(r.band, "Ka") || !strcasecmp(r.band, "Laser")) ? C_ALERT : C_WARN, 0);
+        lv_label_set_text(lbl_radar_last, r.text[0] ? r.text : b);
+        lv_obj_set_style_text_color(lbl_radar_last, C_FG, 0);
+    } else if (has) {
+        if (r.band[0] && strcmp(r.band, "-") && r.freq > 0.001)
+            snprintf(b, sizeof b, "%s  %.3f GHz  ·  %s", r.band, r.freq, r.muted ? "muted" : "scanning");
+        else
+            snprintf(b, sizeof b, "%s", r.muted ? "armed  ·  muted" : "armed  ·  scanning");
+        lv_label_set_text(lbl_radar_state, b);
+        lv_obj_set_style_text_color(lbl_radar_state, C_OK, 0);
+        if (r.text[0]) {
+            lv_label_set_text(lbl_radar_last, r.text);
+            lv_obj_set_style_text_color(lbl_radar_last, C_FG2, 0);
+        } else if (r.count) {
+            char ag[16], lb[96];
+            snprintf(lb, sizeof lb, "last: %s %.3f GHz %s (%s ago)", r.band, r.freq, r.dir, fmt_age(tick_ms() - r.ms, ag, sizeof ag));
+            lv_label_set_text(lbl_radar_last, lb);
+            lv_obj_set_style_text_color(lbl_radar_last, C_MUTED, 0);
+        } else {
+            lv_label_set_text(lbl_radar_last, "no alerts since boot");
+            lv_obj_set_style_text_color(lbl_radar_last, C_MUTED, 0);
+        }
+    } else {
+        lv_label_set_text(lbl_radar_state, "no detector");
+        lv_obj_set_style_text_color(lbl_radar_state, C_MUTED, 0);
+        lv_label_set_text(lbl_radar_last, "no alerts since boot");
+        lv_obj_set_style_text_color(lbl_radar_last, C_MUTED, 0);
+    }
+    lv_label_set_text_fmt(kv_radar_count, "%u", r.count);
+    lv_label_set_text(kv_radar_mode, r.mode[0] ? r.mode : "-");
+    if (r.muted) lv_obj_add_state(btn_mute, LV_STATE_CHECKED); else lv_obj_clear_state(btn_mute, LV_STATE_CHECKED);
+    ui_mark_dirty();
+}
+
 void view_deck_tick(void)
 {
     update_cam(g_front, cv_prev, buf_prev, &seq_prev, PREV_W, PREV_H, pill_prev, 0);
     update_cam(g_rear, cv_thumb, buf_thumb, &seq_thumb, THUMB_W, THUMB_H, pill_thumb, 1);
+    update_deck_radar(0);
 }
 
 void view_deck_slow(void)
@@ -237,10 +285,10 @@ void view_deck_slow(void)
     }
 
     /* system */
-    lv_bar_set_value(bar_cpu, g_sys.cpu_pct, LV_ANIM_ON); lv_label_set_text_fmt(val_cpu, "%d%%", g_sys.cpu_pct);
-    lv_bar_set_value(bar_mem, g_sys.mem_pct, LV_ANIM_ON); lv_label_set_text_fmt(val_mem, "%d / %d MB", g_sys.mem_used_mb, g_sys.mem_total_mb);
+    lv_bar_set_value(bar_cpu, g_sys.cpu_pct, LV_ANIM_OFF); lv_label_set_text_fmt(val_cpu, "%d%%", g_sys.cpu_pct);
+    lv_bar_set_value(bar_mem, g_sys.mem_pct, LV_ANIM_OFF); lv_label_set_text_fmt(val_mem, "%d / %d MB", g_sys.mem_used_mb, g_sys.mem_total_mb);
     int np = g_sys.net_kbps / 200; if (np > 100) np = 100;
-    lv_bar_set_value(bar_net, np, LV_ANIM_ON);
+    lv_bar_set_value(bar_net, np, LV_ANIM_OFF);
     if (g_sys.net_kbps >= 1000) lv_label_set_text_fmt(val_net, "%d.%d Mbps", g_sys.net_kbps / 1000, (g_sys.net_kbps / 100) % 10);
     else lv_label_set_text_fmt(val_net, "%d kbps", g_sys.net_kbps);
     lv_label_set_text_fmt(kv_temp, "%d \xC2\xB0" "C", g_sys.temp_c);
@@ -249,18 +297,9 @@ void view_deck_slow(void)
     lv_label_set_text_fmt(kv_load, "%d.%02d  ·  %d proc", g_sys.load_x100 / 100, g_sys.load_x100 % 100, g_sys.procs);
 
     /* radar */
-    radar_t r; hub_radar(&r); hub_client_t rn;
-    int has = hub_client_by_role("radar", &rn) == 0;
-    if (r.alert) { snprintf(b, sizeof b, "%s  %.3f  %s", r.band, r.freq, r.dir); lv_label_set_text(lbl_radar_state, b); lv_obj_set_style_text_color(lbl_radar_state, C_ALERT, 0); }
-    else if (has) { lv_label_set_text(lbl_radar_state, r.muted ? "armed  ·  muted" : "armed"); lv_obj_set_style_text_color(lbl_radar_state, C_OK, 0); }
-    else { lv_label_set_text(lbl_radar_state, "no detector"); lv_obj_set_style_text_color(lbl_radar_state, C_MUTED, 0); }
-    if (r.count) { char ag[16], lb[96]; snprintf(lb, sizeof lb, "last: %s %.3f GHz %s  (%s ago)", r.band, r.freq, r.dir, fmt_age(tick_ms() - r.ms, ag, sizeof ag)); lv_label_set_text(lbl_radar_last, lb); }
-    else lv_label_set_text(lbl_radar_last, "no alerts since boot");
-    lv_label_set_text_fmt(kv_radar_count, "%u", r.count);
-    lv_label_set_text(kv_radar_mode, r.mode[0] ? r.mode : "-");
+    update_deck_radar(1);
     { gps_fix_t g; int st = hub_gps_best(&g, "");
       if (st < 0) { lv_label_set_text(kv_gps, "no source"); lv_obj_set_style_text_color(kv_gps, C_MUTED, 0); }
       else if (st == 0) { lv_label_set_text_fmt(kv_gps, "%s  no fix  %d/%d sats", g.src, g.sats, g.vis); lv_obj_set_style_text_color(kv_gps, C_WARN, 0); }
       else { lv_label_set_text_fmt(kv_gps, "%s  %d mph  %d sats", g.src, (int)(g.mph + 0.5), g.sats); lv_obj_set_style_text_color(kv_gps, C_OK, 0); } }
-    if (r.muted) lv_obj_add_state(btn_mute, LV_STATE_CHECKED); else lv_obj_clear_state(btn_mute, LV_STATE_CHECKED);
 }

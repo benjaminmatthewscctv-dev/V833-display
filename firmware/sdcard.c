@@ -21,6 +21,31 @@ static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 static FILE *logf = NULL;
 static int log_lines = 0;
 static unsigned boot_id = 0;
+static volatile int backup_dirty = 0;
+
+static void copy_file_quiet(const char *src, const char *dst)
+{
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out >= 0) {
+        char buf[4096];
+        ssize_t r;
+        while ((r = read(in, buf, sizeof buf)) > 0) {
+            if (write(out, buf, (size_t)r) != r) break;
+        }
+        close(out);
+    }
+    close(in);
+}
+
+static void do_backup_files(void)
+{
+    if (!st.mounted) return;
+    copy_file_quiet("/etc/bimo.conf", SD_DIR "/backup/bimo.conf");
+    copy_file_quiet("/etc/gt911_config.bin", SD_DIR "/backup/gt911_config.bin");
+    backup_dirty = 0;
+}
 
 static int dev_present(void) { return file_exists("/dev/mmcblk0"); }
 
@@ -91,7 +116,7 @@ void sd_init(void)
     memset(&st, 0, sizeof st);
     st.present = dev_present();
     if (!st.present) { blog("sd: no card"); return; }
-    if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); sd_backup_config(); }
+    if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); do_backup_files(); }
 }
 
 /* Erase the card and give it one FAT32 volume over the whole device (the stock dashcam's "superfloppy" layout), then mount
@@ -118,7 +143,7 @@ int sd_format(char *msg, int n)
     sync(); usleep(500000);
     if (file_exists("/dev/mmcblk0p1")) { usleep(1500000); }
     if (rc != 0) { snprintf(msg, n, "newfs_msdos failed (%d)", rc); blog("sd: %s", msg); pthread_mutex_unlock(&mx); return -1; }
-    if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); sd_backup_config(); snprintf(msg, n, "card formatted: %u MB free", st.free_mb); blog("sd: %s", msg); }
+    if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); do_backup_files(); snprintf(msg, n, "card formatted: %u MB free", st.free_mb); blog("sd: %s", msg); }
     else snprintf(msg, n, "formatted, but the new volume did not mount: re-insert the card");
     pthread_mutex_unlock(&mx);
     return st.mounted ? 0 : -1;
@@ -134,8 +159,9 @@ void sd_poll(void)
         umount2(SD_MNT, MNT_DETACH);
         st.mounted = 0; st.total_mb = st.free_mb = 0;
     } else if (!st.mounted && present) {
-        if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); sd_backup_config(); }
+        if (try_mount() == 0) { st.mounted = 1; refresh_space(); open_log(); do_backup_files(); }
     } else if (st.mounted) {
+        if (backup_dirty) do_backup_files();
         static int tick = 0; if (++tick % 10 == 0) refresh_space();
         if (logf && log_lines) { fflush(logf); log_lines = 0; }
     }
@@ -180,5 +206,5 @@ const char *sd_snapshot(const uint32_t *xrgb, int w, int h, const char *tag, cha
 void sd_backup_config(void)
 {
     if (!st.mounted) return;
-    run_cmd("cp -f /etc/bimo.conf " SD_DIR "/backup/bimo.conf 2>/dev/null; cp -f /etc/gt911_config.bin " SD_DIR "/backup/gt911_config.bin 2>/dev/null; true");
+    backup_dirty = 1;
 }

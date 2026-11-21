@@ -193,6 +193,7 @@ static int decode_frame(src_t *s, const uint8_t *jpg, size_t n)
     o_writing = w;
     int x0, y0, iw, ih;
     blit_fit(obuf[w], &x0, &y0, &iw, &ih);
+    if (obuf_iommu[w]) disp_ion_flush(obuf[w], (unsigned long)OW * OH * 4);
     pthread_mutex_lock(&omx);
     o_cur = w; o_seq++; o_x0 = x0; o_y0 = y0; o_iw = iw; o_ih = ih;
     pthread_mutex_unlock(&omx);
@@ -290,6 +291,22 @@ static void on_hello(src_t *s, const char *json, size_t n)
     blog("mirror: hello %s (%s) %dx%d touch=%d", s->pub.name, s->pub.role, s->pub.src_w, s->pub.src_h, s->pub.touch);
 }
 
+/* Drain any bytes already sitting in the kernel socket buffer without blocking */
+static void drain_nonblock(src_t *s)
+{
+    while (s->fd >= 0) {
+        if (s->rxlen == s->rxcap) {
+            if (s->rxcap >= RXBUF_MAX) break;
+            size_t nc = s->rxcap * 2; if (nc > RXBUF_MAX) nc = RXBUF_MAX;
+            uint8_t *nb = realloc(s->rx, nc); if (!nb) break;
+            s->rx = nb; s->rxcap = nc;
+        }
+        ssize_t r = recv(s->fd, s->rx + s->rxlen, s->rxcap - s->rxlen, MSG_DONTWAIT);
+        if (r <= 0) break;
+        s->rxlen += (size_t)r;
+    }
+}
+
 /* consume as many complete messages as the buffer holds; returns bytes consumed */
 static size_t parse_framed(src_t *s)
 {
@@ -302,7 +319,22 @@ static size_t parse_framed(src_t *s)
         if (s->rxlen - off < 12 + len) break;
         uint8_t type = h[4]; uint8_t *p = h + 12;
         switch (type) {
-        case 1: on_frame(s, p, len); break;
+        case 1: {
+            drain_nonblock(s);
+            h = s->rx + off;
+            p = h + 12;
+            size_t scan = off + 12 + len;
+            int skip = 0;
+            while (s->rxlen - scan >= 12 && memcmp(s->rx + scan, "BMR1", 4) == 0) {
+                uint8_t nt = s->rx[scan + 4];
+                uint32_t nlen = s->rx[scan + 8] | (s->rx[scan + 9] << 8) | (s->rx[scan + 10] << 16) | ((uint32_t)s->rx[scan + 11] << 24);
+                if (nlen > RXBUF_MAX - 12 || s->rxlen - scan < 12 + nlen) break;
+                if (nt == 1) { skip = 1; break; }
+                scan += 12 + nlen;
+            }
+            if (!skip) on_frame(s, p, len);
+            break;
+        }
         case 9: on_h264(s, p, len); break;
         case 2: on_hello(s, (const char *)p, len); break;
         case 3: src_tx(s, 7, "{\"t\":\"pong\"}"); break;
@@ -324,7 +356,17 @@ static size_t parse_raw(src_t *s)
         size_t j = i + 2;
         while (j + 1 < s->rxlen && !(s->rx[j] == 0xFF && s->rx[j+1] == 0xD9)) j++;
         if (j + 1 >= s->rxlen) return i;            /* incomplete frame: wait */
-        on_frame(s, s->rx + i, j + 2 - i);
+        drain_nonblock(s);
+        /* check if another complete raw JPEG follows in rx */
+        size_t ni = j + 2;
+        while (ni + 1 < s->rxlen && !(s->rx[ni] == 0xFF && s->rx[ni+1] == 0xD8)) ni++;
+        size_t nj = ni + 2;
+        int has_newer = 0;
+        if (ni + 1 < s->rxlen) {
+            while (nj + 1 < s->rxlen && !(s->rx[nj] == 0xFF && s->rx[nj+1] == 0xD9)) nj++;
+            if (nj + 1 < s->rxlen) has_newer = 1;
+        }
+        if (!has_newer) on_frame(s, s->rx + i, j + 2 - i);
         off = j + 2;
     }
 }
@@ -337,6 +379,7 @@ static void *src_thread(void *arg)
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 5);   /* decoding yields to the UI thread */
     int mode = 0;     /* 0 unknown, 1 framed, 2 raw */
     int one = 1; setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(s->fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof one);
     struct timeval tv = { 15, 0 }; setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     s->win_ms = tick_ms();
     while (s->run) {
@@ -349,6 +392,8 @@ static void *src_thread(void *arg)
         int r = (int)recv(s->fd, s->rx + s->rxlen, s->rxcap - s->rxlen, 0);
         if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
         s->rxlen += (size_t)r;
+        setsockopt(s->fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof one);
+        drain_nonblock(s);
         if (!mode && s->rxlen >= 4) {
             if (!memcmp(s->rx, "BMR1", 4)) { mode = 1; s->pub.framed = 1; }
             else { mode = 2; s->pub.framed = 0; strncpy(s->pub.role, "stream", 15); }
@@ -483,6 +528,13 @@ uint32_t *mirror_frame(uint32_t *seq, int *x0, int *y0, int *iw, int *ih)
     if (x0) *x0 = o_x0; if (y0) *y0 = o_y0; if (iw) *iw = o_iw; if (ih) *ih = o_ih;
     pthread_mutex_unlock(&omx);
     return b;
+}
+unsigned long long mirror_frame_iommu(void)
+{
+    pthread_mutex_lock(&omx);
+    unsigned long long a = (o_ui >= 0) ? obuf_iommu[o_ui] : 0;
+    pthread_mutex_unlock(&omx);
+    return a;
 }
 static src_t *active_src(void)
 {

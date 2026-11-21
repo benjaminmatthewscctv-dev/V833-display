@@ -5,7 +5,7 @@
 
 /*
  * Copy this file as `lv_conf.h`
- * 1. simply next to the `lvgl` folder
+ * 1. simply next to the `lvgl` folde
  * 2. or any other places and
  *    - define `LV_CONF_INCLUDE_SIMPLE`
  *    - add the path as include path
@@ -283,7 +283,7 @@
     *LV_LOG_LEVEL_INFO        Log important events
     *LV_LOG_LEVEL_WARN        Log if something unwanted happened but didn't cause a problem
     *LV_LOG_LEVEL_ERROR       Only critical issue, when the system may fail
-    *LV_LOG_LEVEL_USER        Only logs added by the user
+    *LV_LOG_LEVEL_USER        Only logs added by the use
     *LV_LOG_LEVEL_NONE        Do not log anything*/
     #define LV_LOG_LEVEL LV_LOG_LEVEL_WARN
 

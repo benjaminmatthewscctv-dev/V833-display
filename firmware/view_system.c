@@ -82,10 +82,10 @@ static void sw_cb(lv_event_t *e)
 static void aout_cb(lv_event_t *e)
 {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
-    g_cfg.audio_out = i; cfg_save();
+    g_cfg.audio_out = i; cfg_save(); audio_apply_route();
     for (int k = 0; k < 3; k++) { if (k == i) lv_obj_add_state(aout_btn[k], LV_STATE_CHECKED); else lv_obj_clear_state(aout_btn[k], LV_STATE_CHECKED); }
     audio_pattern("ok");
-    ui_toast("AUDIO OUTPUT", i == 0 ? "auto: the car line-out while the cyberdeck is on the hub, else the speaker" : i == 1 ? "speaker only" : "3.5 mm line-out only (the car)", C_INFO);
+    ui_toast("AUDIO OUTPUT", i == 0 ? "auto: 3.5 mm line-out (speaker muted) on hub, else speaker" : i == 1 ? "speaker + 3.5 mm" : "3.5 mm line-out only (internal speaker muted)", C_INFO);
 }
 static uint32_t fmt_armed_ms = 0; static volatile int fmt_busy = 0; static char fmt_result[80] = "";
 static void *fmt_thread(void *a) { (void)a; char m[80]; int r = sd_format(m, sizeof m); snprintf(fmt_result, sizeof fmt_result, "%s%s", r == 0 ? "" : "! ", m); fmt_busy = 0; return NULL; }

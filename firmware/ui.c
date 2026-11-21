@@ -37,7 +37,9 @@ static const view_def_t VIEWS[V_COUNT] = {
 };
 
 /* ---------------- helpers ---------------- */
-void ui_mark_dirty(void) { g_dirty = 1; }
+/* flush_cb in main.c sets g_dirty = 1 once LVGL actually renders into g_rbuf;
+ * setting it early before refr_timer runs would flip an un-rendered buffer. */
+void ui_mark_dirty(void) { (void)0; }
 
 static void plain(lv_obj_t *o)
 {
@@ -284,34 +286,37 @@ static void build_banner(lv_obj_t *scr)
     lv_obj_add_event_cb(ban_mute, banner_mute_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(banner, LV_OBJ_FLAG_HIDDEN);
 }
+static void chip_set(lv_obj_t *chip, const char *txt, lv_color_t col);
+
 static void banner_update(void)
 {
     radar_t r; hub_radar(&r);
-    int show = r.alert;
-    if (show) {
-        lv_label_set_text(ban_band, r.band);
-        { char fb[24]; snprintf(fb, sizeof fb, "%.3f GHz", r.freq); lv_label_set_text(ban_freq, fb); }
-        char d[12]; snprintf(d, sizeof d, "%s", r.dir); for (char *p = d; *p; p++) if (*p >= 'a' && *p <= 'z') *p -= 32;
-        lv_label_set_text(ban_dir, d);
-        lv_label_set_text(ban_text, r.text);
-        for (int i = 0; i < 9; i++) lv_obj_set_style_bg_opa(ban_bars[i], i < r.str ? LV_OPA_COVER : LV_OPA_30, 0);
-        lv_color_t c = !strcmp(r.band, "Laser") ? C_ALERT : !strcmp(r.band, "Ka") ? C_ALERT : C_WARN;
-        lv_obj_set_style_border_color(banner, c, 0);
-        lv_obj_set_style_bg_color(banner, !strcmp(r.band, "K") || !strcmp(r.band, "X") ? lv_color_hex(0x3a2a0a) : lv_color_hex(0x3a0d0d), 0);
-        if (r.muted) lv_obj_add_state(ban_mute, LV_STATE_CHECKED); else lv_obj_clear_state(ban_mute, LV_STATE_CHECKED);
-        if (lv_obj_has_flag(banner, LV_OBJ_FLAG_HIDDEN)) { lv_obj_clear_flag(banner, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(banner); }
+    /* Radar reports in the dedicated RADAR sections (DECK + RADAR view) and on the GPS sidebar;
+     * keep the full-screen top banner hidden so it does not cover other views. */
+    if (!lv_obj_has_flag(banner, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(banner, LV_OBJ_FLAG_HIDDEN);
+        ui_mark_dirty();
+    }
+    if (r.alert) {
         /* tone: on new alert, then every 4 s while strong */
         uint32_t now = tick_ms();
         if (g_cfg.radar_tone && !r.muted && (r.gen != radar_gen_seen || (r.str >= 7 && now - radar_last_tone > 4000))) {
             if (r.gen != radar_gen_seen || now - radar_last_tone > 1500) {
-                audio_pattern(!strcmp(r.band, "Laser") ? "laser" : !strcmp(r.band, "Ka") ? "radar_ka" : "radar_k");
+                audio_pattern(!strcasecmp(r.band, "Laser") ? "laser" : !strcasecmp(r.band, "Ka") ? "radar_ka" : "radar_k");
                 radar_last_tone = now;
             }
         }
+        if (r.gen != radar_gen_seen && chip_radar) {
+            char b[48];
+            if (!strcasecmp(r.band, "Laser")) snprintf(b, sizeof b, "LASER  %s", r.dir);
+            else snprintf(b, sizeof b, "%s %.3fG", r.band, r.freq);
+            chip_set(chip_radar, b, C_ALERT);
+            ui_mark_dirty();
+        }
+        radar_gen_seen = r.gen;
+    } else if (r.gen != radar_gen_seen) {
         radar_gen_seen = r.gen;
         ui_mark_dirty();
-    } else if (!lv_obj_has_flag(banner, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_add_flag(banner, LV_OBJ_FLAG_HIDDEN); ui_mark_dirty();
     }
 }
 void ui_radar_test(void)
@@ -494,8 +499,9 @@ static lv_obj_t *mk_chip(lv_obj_t *p, const char *icon)
 static void chip_set(lv_obj_t *chip, const char *txt, lv_color_t col)
 {
     lv_obj_t *ic = lv_obj_get_child(chip, 0), *tx = lv_obj_get_child(chip, 1);
+    const char *old = lv_label_get_text(tx);
+    if (!old || strcmp(old, txt) != 0) lv_label_set_text(tx, txt);
     lv_obj_set_style_text_color(ic, col, 0);
-    lv_label_set_text(tx, txt);
     lv_obj_set_style_border_color(chip, lv_color_mix(col, C_LINE, 90), 0);
 }
 
@@ -609,6 +615,7 @@ void ui_show_view(int v)
     }
     cur_view = v;
     ui_set_cam_pause_for_view();
+    if (VIEWS[v].slow) VIEWS[v].slow();
     if (VIEWS[v].tick) VIEWS[v].tick();
     if (!lv_obj_has_flag(kb, LV_OBJ_FLAG_HIDDEN)) { lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN); lv_keyboard_set_textarea(kb, NULL); }
     ui_mark_dirty();
@@ -639,6 +646,29 @@ void ui_fullscreen(int on)
     ui_mark_dirty();
 }
 int ui_is_fullscreen(void) { return fullscreen; }
+int ui_overlay_visible(void)
+{
+    if (cal_active) return 1;
+    if (toast && !lv_obj_has_flag(toast, LV_OBJ_FLAG_HIDDEN)) return 1;
+    if (banner && !lv_obj_has_flag(banner, LV_OBJ_FLAG_HIDDEN)) return 1;
+    if (kb && !lv_obj_has_flag(kb, LV_OBJ_FLAG_HIDDEN)) return 1;
+    return 0;
+}
+int ui_canvas_update_fast(lv_obj_t *cv, void *buf, unsigned long long iommu, int w, int h)
+{
+    lv_draw_buf_t *db = lv_canvas_get_draw_buf(cv);
+    if (!ui_overlay_visible() && iommu && db && (int)db->header.w == w && (int)db->header.h == h && lv_obj_get_style_radius(cv, 0) == 0) {
+        lv_area_t a; lv_obj_get_coords(cv, &a);
+        if (a.x1 >= 0 && a.y1 >= 0 && (a.x2 - a.x1 + 1) == w && (a.y2 - a.y1 + 1) == h && a.x2 < UI_W && a.y2 < UI_H) {
+            db->data = (uint8_t *)buf;
+            db->unaligned_data = buf;
+            if (disp_g2d_blit_rbuf(iommu, w, h, a.x1, a.y1) == 0) return 1;
+        }
+    }
+    lv_canvas_set_buffer(cv, buf, w, h, LV_COLOR_FORMAT_XRGB8888);
+    lv_obj_invalidate(cv);
+    return 0;
+}
 
 /* ---------------- timers ---------------- */
 /* video frames: checked every 8 ms so each decoded frame is shown on the next display refresh instead of on the 66 ms
@@ -648,6 +678,8 @@ static void frame_tick(lv_timer_t *t)
     (void)t;
     if (cur_view == V_MIRROR) view_mirror_frame();
     else if (cur_view == V_GPS) view_gps_frame();
+    else if (cur_view == V_DECK) view_deck_tick();
+    else if (cur_view == V_CAMS) view_cams_tick();
 }
 
 static void fast_tick(lv_timer_t *t)
@@ -691,7 +723,7 @@ static void slow_tick(lv_timer_t *t)
     sysmon_sample(&g_sys);
     net_status(&g_net);
     sd_poll();
-    for (int i = 0; i < V_COUNT; i++) if (VIEWS[i].slow) {
+    for (int i = 0; i < V_COUNT; i++) if (VIEWS[i].slow && (i == cur_view || i == V_GPS || i == V_MIRROR)) {
         uint32_t a = tick_ms(); VIEWS[i].slow();
         if (tick_ms() - a > 30) blog("prof: slow %s took %u ms", VIEWS[i].name, tick_ms() - a);
     }
@@ -759,9 +791,10 @@ void ui_build(void)
     build_toast(scr);
     build_keyboard(scr);
 
-    lv_timer_create(fast_tick, 66, NULL);
-    lv_timer_create(frame_tick, 8, NULL);
+    lv_timer_create(fast_tick, 33, NULL);
+    lv_timer_create(frame_tick, 4, NULL);
     lv_timer_create(slow_tick, 1000, NULL);
     slow_tick(NULL);
     ui_show_view(V_DECK);
+    lv_refr_now(NULL);
 }

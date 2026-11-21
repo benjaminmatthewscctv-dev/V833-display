@@ -43,7 +43,7 @@
 #define STAGE   "/tmp/bimo_new"
 #define PART    "/tmp/bimo_new.part"
 #define RUNNING "/tmp/bimo"
-#define MAX_BIN (7 * 1024 * 1024)        /* extend tail budget after the /usr squashfs */
+#define MAX_BIN (256 * 4096)             /* extend tail budget: mtd4 is 9 MB (2304 blocks), skip=2048 -> 256 blocks (1 MB) */
 #define TC_HOOK "/etc/tc_hook"
 
 static const char hook_text[] =
@@ -227,8 +227,7 @@ static void *client_thread(void *a)
         if (r) reply(fd, "ERR g2dtest %d", r); else reply(fd, "DONE /tmp/g2dtest.argb %dx%d from %dx%d", g[2], g[3], g[0], g[1]); goto done;
     }
     if (!strcmp(cmd, "vdecdump")) { vdec_dump_request(); reply(fd, "DONE next hardware frame -> /tmp/src.nv12 + /tmp/dst.argb"); goto done; }
-    if (!strcmp(cmd, "mapdump")) {             /* the mirror's current output buffer -> /tmp/map.argb ("W H
-" + raw XRGB8888); fetch with cmd=get */
+    if (!strcmp(cmd, "mapdump")) {             /* the mirror's current output buffer -> /tmp/map.argb ("W H\n" + raw XRGB8888); fetch with cmd=get */
         int w = 0, h = 0; int r = mirror_dump_output("/tmp/map.argb", &w, &h);
         if (r) reply(fd, "ERR mapdump %d", r); else reply(fd, "DONE /tmp/map.argb %dx%d", w, h);
         goto done;
@@ -271,19 +270,25 @@ static void *client_thread(void *a)
         if (strcmp(v, "yes")) { reply(fd, "ERR add confirm=yes to erase the card"); goto done; }
         char m[80]; int r = sd_format(m, sizeof m); reply(fd, "%s %s", r == 0 ? "DONE" : "ERR", m); goto done;
     }
-    if (!strcmp(cmd, "set")) {                 /* cmd=set key=hostname value=Nav : a /etc/bimo.conf setting, saved */
+    if (!strcmp(cmd, "set")) {                 /* cmd=set name=hostname value=Nav : a /etc/bimo.conf setting, saved */
+        extern cam_t *g_front, *g_rear;
         char key2[32], val[80]; kv(line, "name", key2, sizeof key2); kv(line, "value", val, sizeof val);
         if (!strcmp(key2, "hostname")) { strncpy(g_cfg.hostname, val, 31); g_cfg.hostname[31] = 0; }
-        else if (!strcmp(key2, "audio_out")) g_cfg.audio_out = atoi(val);
+        else if (!strcmp(key2, "audio_out")) { g_cfg.audio_out = atoi(val); audio_apply_route(); }
+        else if (!strcmp(key2, "volume")) { g_cfg.volume = atoi(val); if (g_cfg.volume < 0) g_cfg.volume = 0; if (g_cfg.volume > 100) g_cfg.volume = 100; audio_set_volume(g_cfg.volume); }
         else if (!strcmp(key2, "gps_full")) g_cfg.gps_full = atoi(val);
-        else if (!strcmp(key2, "brightness")) g_cfg.brightness = atoi(val);
+        else if (!strcmp(key2, "brightness")) { g_cfg.brightness = atoi(val); set_brightness(g_cfg.brightness); }
         else if (!strcmp(key2, "radar_tone")) g_cfg.radar_tone = atoi(val);
         else if (!strcmp(key2, "vdec")) g_cfg.vdec = atoi(val);
         else if (!strcmp(key2, "vdec_copy")) g_cfg.vdec_copy = atoi(val);
         else if (!strcmp(key2, "vdec_settle")) g_cfg.vdec_settle = atoi(val);
         else if (!strcmp(key2, "vdec_import")) { g_cfg.vdec_import = atoi(val); vdec_retry(); }
         else if (!strcmp(key2, "vdec_fmt")) { g_cfg.vdec_fmt = (int)strtol(val, 0, 0); vdec_retry(); }
-        else { reply(fd, "ERR settable: hostname audio_out gps_full brightness radar_tone vdec vdec_fmt vdec_import vdec_settle vdec_copy"); goto done; }
+        else if (!strcmp(key2, "cam_reset")) {
+            cam_params_default(&g_cfg.cam[0]); cam_params_default(&g_cfg.cam[1]);
+            cam_set_params(g_front, &g_cfg.cam[0]); cam_set_params(g_rear, &g_cfg.cam[1]);
+        }
+        else { reply(fd, "ERR settable: hostname audio_out volume gps_full brightness radar_tone vdec vdec_fmt vdec_import vdec_settle vdec_copy cam_reset"); goto done; }
         cfg_save(); blog("update: set %s=%s", key2, val); reply(fd, "DONE %s=%s", key2, val); goto done;
     }
     if (!strcmp(cmd, "dmesg")) {               /* the kernel log ring (read-only) */

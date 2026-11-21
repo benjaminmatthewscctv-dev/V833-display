@@ -105,14 +105,18 @@ static void parse_ctrl_item(node_t *n, jdoc_t *d, int obj)
     int mn = json_get(d, obj, "min"); if (mn >= 0) c->min = json_int(d, mn, 0);
     int mk = json_get(d, obj, "max"); if (mk >= 0) c->max = json_int(d, mk, 100);
 }
-static void push_event(const char *from, const char *title, const char *msg, const char *lvl)
+static void push_event_ex(const char *from, const char *title, const char *msg, const char *lvl, int show_toast)
 {
     hub_event_t e; memset(&e, 0, sizeof e);
     strncpy(e.from, from, 31); strncpy(e.title, title, 39); strncpy(e.msg, msg, 95); strncpy(e.lvl, lvl, 7);
     e.ms = tick_ms();
     events[ev_head] = e; ev_head = (ev_head + 1) % HUB_EVT_N; if (ev_cnt < HUB_EVT_N) ev_cnt++;
-    if (((toast_w + 1) % 8) != toast_r) { toasts[toast_w] = e; toast_w = (toast_w + 1) % 8; }
+    if (show_toast && ((toast_w + 1) % 8) != toast_r) { toasts[toast_w] = e; toast_w = (toast_w + 1) % 8; }
     gen++;
+}
+static void push_event(const char *from, const char *title, const char *msg, const char *lvl)
+{
+    push_event_ex(from, title, msg, lvl, strcmp(title, "RADAR") != 0);
 }
 static void node_log(node_t *n, const char *lvl, const char *msg)
 {
@@ -189,23 +193,30 @@ static void handle_line(node_t *n, char *line, int len)
         int al = json_bool(&d, json_get(&d, 0, "alert"), 1);
         int was = radar.alert;
         radar.alert = al;
-        if (al) {
-            char b[48];
-            json_str(&d, json_get(&d, 0, "band"), b, sizeof b); if (b[0]) strncpy(radar.band, b, 7);
-            radar.freq = json_num(&d, json_get(&d, 0, "freq"), radar.freq);
-            radar.str = json_int(&d, json_get(&d, 0, "str"), radar.str);
-            json_str(&d, json_get(&d, 0, "dir"), b, sizeof b); if (b[0]) strncpy(radar.dir, b, 7);
-            json_str(&d, json_get(&d, 0, "text"), b, sizeof b); strncpy(radar.text, b, 47);
-            if (!was) radar.count++;
-        }
+        char b[64];
+        int tb = json_get(&d, 0, "band");
+        if (tb >= 0) { json_str(&d, tb, b, sizeof b); if (b[0]) strncpy(radar.band, b, 7); }
+        int tf = json_get(&d, 0, "freq");
+        if (tf >= 0) radar.freq = json_num(&d, tf, radar.freq);
+        int ts = json_get(&d, 0, "str");
+        if (ts >= 0) radar.str = json_int(&d, ts, radar.str);
+        else if (!al) radar.str = 0;
+        int td = json_get(&d, 0, "dir");
+        if (td >= 0) { json_str(&d, td, b, sizeof b); if (b[0]) strncpy(radar.dir, b, 7); }
+        int tx = json_get(&d, 0, "text");
+        if (tx >= 0) { json_str(&d, tx, b, sizeof b); strncpy(radar.text, b, 47); }
+        else if (!al) radar.text[0] = 0;
+        if (al && !was) radar.count++;
         int mt = json_get(&d, 0, "muted"); if (mt >= 0) radar.muted = json_bool(&d, mt, 0);
         int sp = json_get(&d, 0, "speed"); if (sp >= 0) radar.speed = json_int(&d, sp, 0);
         int lm = json_get(&d, 0, "limit"); if (lm >= 0) radar.limit = json_int(&d, lm, 0);
         char m[16]; json_str(&d, json_get(&d, 0, "mode"), m, sizeof m); if (m[0]) strncpy(radar.mode, m, 15);
         radar.ms = tick_ms(); radar.gen++;
         if (al && !was) {
-            char msg[64]; snprintf(msg, sizeof msg, "%s band  %.3f GHz  %s", radar.band, radar.freq, radar.dir);
-            push_event(n->c.name, "RADAR", msg, "alert");
+            char msg[64];
+            if (!strcasecmp(radar.band, "Laser")) snprintf(msg, sizeof msg, "LASER ALERT  %s  %s", radar.dir, radar.text);
+            else snprintf(msg, sizeof msg, "%s band  %.3f GHz  %s", radar.band, radar.freq, radar.dir);
+            push_event_ex(n->c.name, "RADAR", msg, "alert", 0);
         }
     } else if (!strcmp(t, "nav")) {            /* driving directions: see hub.h */
         nav.active = json_bool(&d, json_get(&d, 0, "active"), 0);
@@ -216,6 +227,9 @@ static void handle_line(node_t *n, char *line, int len)
         json_str(&d, json_get(&d, 0, "remaining"), nav.remaining, sizeof nav.remaining);
         json_str(&d, json_get(&d, 0, "eta"), nav.eta, sizeof nav.eta);
         json_str(&d, json_get(&d, 0, "where"), nav.where, sizeof nav.where);
+        int tv = json_get(&d, 0, "vvol"); if (tv >= 0) nav.vvol = json_int(&d, tv, 85); else if (nav.vvol == 0 && !nav.vmute) nav.vvol = 85;
+        int tm = json_get(&d, 0, "vmute"); if (tm >= 0) nav.vmute = json_bool(&d, tm, 0);
+        char vm[20]; json_str(&d, json_get(&d, 0, "vmode"), vm, sizeof vm); if (vm[0]) strncpy(nav.vmode, vm, sizeof nav.vmode - 1);
         nav.ms = tick_ms(); nav_gen++;
     } else if (!strcmp(t, "gps")) {            /* a position source: see hub.h */
         char src[12]; json_str(&d, json_get(&d, 0, "src"), src, sizeof src); if (!src[0]) strncpy(src, n->c.role, 11);
@@ -318,11 +332,17 @@ static void *node_thread(void *arg)
         }
     }
     blog("hub: %s disconnected", n->c.name);
-    if (!strcmp(n->c.role, "deck")) { extern void audio_set_route_hint(int); audio_set_route_hint(0); }
     pthread_mutex_lock(&mx);
     push_event(n->c.name, "Node offline", n->c.role, "warn");
     if (!strcmp(n->c.role, "radar")) { radar.alert = 0; radar.gen++; }
     close(n->fd); n->fd = -1; n->used = 0; gen++;
+    if (!strcmp(n->c.role, "deck")) {
+        int any_deck = 0;
+        for (int i = 0; i < HUB_MAX_CLIENTS; i++)
+            if (nodes[i].used && !strcmp(nodes[i].c.role, "deck")) { any_deck = 1; break; }
+        extern void audio_set_route_hint(int);
+        if (any_deck) audio_set_route_hint(1);
+    }
     pthread_mutex_unlock(&mx);
     return NULL;
 }
@@ -411,6 +431,7 @@ void hub_send_ctrl(int id, const char *ctrl_id, int v)
         for (int k = 0; k < nodes[i].c.nctrl; k++) if (!strcmp(nodes[i].c.ctrl[k].id, ctrl_id)) {
             if (!strcmp(nodes[i].c.ctrl[k].kind, "button")) break;
             nodes[i].c.ctrl[k].v = v; nodes[i].c.gen++;
+            if (!strcmp(ctrl_id, "volume")) { extern void audio_set_volume(int); g_cfg.volume = v; audio_set_volume(v); cfg_save(); }
         }
     pthread_mutex_unlock(&mx);
     hub_send_json(id, j);
@@ -484,16 +505,16 @@ int hub_pop_toast(hub_event_t *out)
 }
 uint32_t hub_gen(void) { return gen; }
 
-/* local test: simulate a Ka alert for ~6 s via the same state machine */
+/* local test: simulate a Ka + Laser alert for ~6 s via the same state machine */
 static void *test_radar_thread(void *a)
 {
     (void)a;
     const char *steps[] = {
-        "{\"t\":\"radar\",\"band\":\"Ka\",\"freq\":34.712,\"str\":3,\"dir\":\"front\",\"alert\":true,\"text\":\"TEST ALERT\"}",
-        "{\"t\":\"radar\",\"band\":\"Ka\",\"freq\":34.712,\"str\":6,\"dir\":\"front\",\"alert\":true,\"text\":\"TEST ALERT\"}",
-        "{\"t\":\"radar\",\"band\":\"Ka\",\"freq\":34.712,\"str\":9,\"dir\":\"front\",\"alert\":true,\"text\":\"TEST ALERT\"}",
-        "{\"t\":\"radar\",\"band\":\"Ka\",\"freq\":34.712,\"str\":5,\"dir\":\"rear\",\"alert\":true,\"text\":\"TEST ALERT\"}",
-        "{\"t\":\"radar\",\"alert\":false}" };
+        "{\"t\":\"radar\",\"band\":\"Ka\",\"freq\":34.712,\"str\":3,\"dir\":\"front\",\"alert\":true,\"text\":\"TEST KA ALERT\"}",
+        "{\"t\":\"radar\",\"band\":\"Ka\",\"freq\":34.712,\"str\":7,\"dir\":\"front\",\"alert\":true,\"text\":\"TEST KA ALERT\"}",
+        "{\"t\":\"radar\",\"band\":\"Ka\",\"freq\":34.712,\"str\":9,\"dir\":\"front\",\"alert\":true,\"text\":\"TEST KA ALERT\"}",
+        "{\"t\":\"radar\",\"band\":\"Laser\",\"freq\":0.000,\"str\":9,\"dir\":\"front\",\"alert\":true,\"text\":\"LASER PULSE FRONT\"}",
+        "{\"t\":\"radar\",\"band\":\"Ka\",\"freq\":34.700,\"str\":0,\"dir\":\"front\",\"alert\":false,\"text\":\"SCANNING\"}" };
     node_t tmp; memset(&tmp, 0, sizeof tmp); tmp.fd = -1; strcpy(tmp.c.name, "self-test"); strcpy(tmp.c.role, "radar");
     for (int i = 0; i < 5; i++) {
         char line[200]; strcpy(line, steps[i]);

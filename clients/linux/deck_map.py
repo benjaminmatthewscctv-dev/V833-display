@@ -2,7 +2,8 @@
 """
 deck_map.py - the cyberdeck's map, rendered on the Pi and streamed to the
 BIMO display as pictures (no screen capture): map tiles around the deck's
-position, the route being navigated, the destination, the deck itself.
+position, the route being navigated, the destination, the deck itself, and
+instantaneous radar alert overlays.
 The display shows it in its GPS view (MAP mode) as a native map panel.
 
 Runs inside deck_agent.py (MapStream thread) or on its own:
@@ -25,7 +26,7 @@ import threading
 import time
 import urllib.request
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
 TILE_STYLES = {
     # CARTO's basemaps answer with an "API KEY REQUIRED" tile since 2025 unless you have a key: osm is the default
@@ -86,6 +87,8 @@ class Tiles:
             except Exception:
                 self.fails[key] = time.time(); im = None
         if im is None: return self.blank
+        if self.style == "osm":
+            im = ImageEnhance.Brightness(im).enhance(0.55)
         with self.lock:
             self.mem[key] = im; self.order.append(key)
             while len(self.order) > 400: self.mem.pop(self.order.pop(0), None)
@@ -94,12 +97,14 @@ class Tiles:
 
 class MapRenderer:
     def __init__(self, w=960, h=640, style="osm"):
-        self.w, self.h = w, h
+        self.w, self.h = max(320, (w // 16) * 16), max(240, (h // 16) * 16)
         self.tiles = Tiles(style)
+        self._grid_key = None
+        self._grid_im = None
         try: self.font = ImageFont.load_default(size=17); self.font_sm = ImageFont.load_default(size=13)
         except TypeError: self.font = self.font_sm = ImageFont.load_default()
 
-    def render(self, center, zoom, heading_up=False, heading=None, route=(), dest=None, pos=None, note="", credit=True):
+    def render(self, center, zoom, heading_up=False, heading=None, route=(), dest=None, pos=None, note="", credit=True, radar_alert=""):
         """center (lat, lon); zoom int; route [[lat, lon], ...]; dest (lat, lon, label); pos {lat, lon, mph, heading}"""
         w, h = self.w, self.h
         rot = (heading or 0.0) if (heading_up and heading is not None) else 0.0
@@ -110,13 +115,17 @@ class MapRenderer:
         x0, y0 = px - side / 2.0, py - side / 2.0              # top-left of the stitched square
         tx0, ty0 = int(math.floor(x0 / 256)), int(math.floor(y0 / 256))
         tx1, ty1 = int(math.floor((x0 + side) / 256)), int(math.floor((y0 + side) / 256))
-        canvas = Image.new("RGB", (side, side), (40, 44, 52))
-        for ty in range(ty0, ty1 + 1):
-            for tx in range(tx0, tx1 + 1):
-                canvas.paste(self.tiles.get(zoom, tx, ty), (int(tx * 256 - x0), int(ty * 256 - y0)))
-        if self.tiles.style == "osm":                          # OSM is a light map: dim it to sit with the display's dark UI
-            from PIL import ImageEnhance
-            canvas = ImageEnhance.Brightness(canvas).enhance(0.55)
+        gkey = (self.tiles.style, zoom, tx0, ty0, tx1, ty1, len(self.tiles.order))
+        if self._grid_key != gkey or self._grid_im is None:
+            gw, gh = (tx1 - tx0 + 1) * 256, (ty1 - ty0 + 1) * 256
+            grid = Image.new("RGB", (gw, gh), (40, 44, 52))
+            for ty in range(ty0, ty1 + 1):
+                for tx in range(tx0, tx1 + 1):
+                    grid.paste(self.tiles.get(zoom, tx, ty), ((tx - tx0) * 256, (ty - ty0) * 256))
+            self._grid_im = grid
+            self._grid_key = (self.tiles.style, zoom, tx0, ty0, tx1, ty1, len(self.tiles.order))
+        ox, oy = int(x0 - tx0 * 256), int(y0 - ty0 * 256)
+        canvas = self._grid_im.crop((ox, oy, ox + side, oy + side))
         d = ImageDraw.Draw(canvas)
         def P(lat, lon):
             x, y = tile_xy(lat, lon, zoom); return (x * 256.0 - x0, y * 256.0 - y0)
@@ -140,8 +149,10 @@ class MapRenderer:
             a = math.radians(hd)
             def R(dx, dy): return (mx + dx * math.cos(a) - dy * math.sin(a), my + dx * math.sin(a) + dy * math.cos(a))
             tri = [R(0, -16), R(11, 12), R(0, 6), R(-11, 12)]
+            if radar_alert:
+                d.ellipse((mx - 36, my - 36, mx + 36, my + 36), outline=(235, 50, 50), width=3)
             d.polygon(tri, fill=(255, 255, 255), outline=(10, 12, 16))
-            d.ellipse((mx - 26, my - 26, mx + 26, my + 26), outline=(76, 194, 255), width=2)
+            d.ellipse((mx - 26, my - 26, mx + 26, my + 26), outline=(235, 50, 50) if radar_alert else (76, 194, 255), width=2)
         else:
             mx, my = w / 2.0, h / 2.0
             d.ellipse((mx - 7, my - 7, mx + 7, my + 7), outline=(120, 135, 150), width=2)
@@ -153,9 +164,13 @@ class MapRenderer:
         d.line((16, h - 18, 16 + L, h - 18), fill=(235, 240, 245), width=3)
         d.text((16, h - 38), ("%g mi" % miles), fill=(235, 240, 245), font=self.font_sm)
         if credit: d.text((w - 170, h - 18), self.tiles.credit, fill=(120, 135, 150), font=self.font_sm)
-        if note: d.text((16, 12), note, fill=(242, 163, 58), font=self.font)
-        d.text((w - 54, 12), "z%d" % zoom, fill=(120, 135, 150), font=self.font_sm)
-        if rot: d.text((w - 54, 30), "HDG", fill=(120, 135, 150), font=self.font_sm)
+        if radar_alert:
+            d.rectangle((10, 8, w - 10, 42), fill=(195, 24, 34), outline=(255, 210, 210), width=2)
+            d.text((20, 15), radar_alert[:56], fill=(255, 255, 255), font=self.font)
+        elif note:
+            d.text((16, 12), note, fill=(242, 163, 58), font=self.font)
+        d.text((w - 54, 48 if radar_alert else 12), "z%d" % zoom, fill=(120, 135, 150), font=self.font_sm)
+        if rot: d.text((w - 54, 66 if radar_alert else 30), "HDG", fill=(120, 135, 150), font=self.font_sm)
         buf = io.BytesIO(); frame.save(buf, "JPEG", quality=74, subsampling=2, optimize=False)
         return buf.getvalue()
 
@@ -164,23 +179,36 @@ class MapStream(threading.Thread):
     """renders the map from the cyberdeck app's state and streams it to the display's mirror port as role 'map'"""
     def __init__(self, hub_url, host_getter, w=960, h=640, style="osm", log=print):
         super().__init__(daemon=True)
+        w, h = max(320, (w // 16) * 16), max(240, (h // 16) * 16)
         self.hub = hub_url.rstrip("/"); self.host_getter = host_getter; self.log = log
         self.r = MapRenderer(w, h, style); self.w, self.h = w, h
         self.zoom_auto = True; self.zoom = 15; self.heading_up = False; self.enabled = True
         self.status = "starting"; self.frames = 0; self.last_center = None; self.route = []; self.route_t = None
         self._stop = False; self._sock = None
+        self._state_lock = threading.Lock()
+        self._state_ev = threading.Event()
+        self._state = (None, None, "", 0.0, "")
 
     # ---- controls (from the display, through deck_agent)
-    def zoom_in(self): self.zoom_auto = False; self.zoom = min(18, self.zoom + 1)
-    def zoom_out(self): self.zoom_auto = False; self.zoom = max(8, self.zoom - 1)
-    def zoom_reset(self): self.zoom_auto = True
-    def stop(self): self._stop = True; self._close()
+    def zoom_in(self): self.zoom_auto = False; self.zoom = min(18, self.zoom + 1); self._state_ev.set()
+    def zoom_out(self): self.zoom_auto = False; self.zoom = max(8, self.zoom - 1); self._state_ev.set()
+    def zoom_reset(self): self.zoom_auto = True; self._state_ev.set()
+    def stop(self): self._stop = True; self._state_ev.set(); self._close()
 
     def _close(self):
         s, self._sock = self._sock, None
         if s:
             try: s.close()
             except OSError: pass
+
+    def _outq(self):
+        s = self._sock
+        if not s: return 0
+        try:
+            import fcntl, termios
+            return struct.unpack("i", fcntl.ioctl(s.fileno(), termios.TIOCOUTQ, bytes(4)))[0]
+        except Exception:
+            return 0
 
     def _send(self, t, payload=b""):
         s = self._sock
@@ -192,7 +220,15 @@ class MapStream(threading.Thread):
         host = self.host_getter()
         if not host: self.status = "no display address yet"; return False
         try:
-            s = socket.create_connection((host, 5833), timeout=5); s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); s.settimeout(None)
+            s = socket.create_connection((host, 5833), timeout=5)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 163840)
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10)
+                s.setsockopt(socket.IPPROTO_TCP, 12, 1)  # TCP_QUICKACK
+            except OSError:
+                pass
+            s.settimeout(None)
         except OSError as e:
             self.status = "connect failed: %s" % e; return False
         self._sock = s
@@ -203,7 +239,7 @@ class MapStream(threading.Thread):
         return True
 
     def _rx(self, s):
-        """the display's side of the stream: pongs, and BYE when it closes the session"""
+        """the display's side of the stream: pongs, ACK canvas resize, and BYE when it closes the session"""
         try:
             while self._sock is s:
                 h = b""
@@ -219,15 +255,38 @@ class MapStream(threading.Thread):
                     if not c: return
                     p += c
                 if t == T_BYE: self.log("map: display closed the map stream"); self.enabled = False; return
+                if t == T_ACK:
+                    try:
+                        j = json.loads(p.decode(errors="replace") or "{}")
+                        nw = (int(j.get("w") or 0) // 16) * 16
+                        nh = (int(j.get("h") or 0) // 16) * 16
+                        if nw >= 320 and nh >= 240 and (nw, nh) != (self.w, self.h):
+                            self.w, self.h = nw, nh
+                            self.r.w, self.r.h = nw, nh
+                            self._state_ev.set()
+                    except Exception:
+                        pass
         except OSError:
             pass
         finally:
             if self._sock is s: self._close()
 
-    def _inputs(self):
-        pos = None; dest = None; note = ""; moving_mph = 0.0
+    def _poll_radar_alert(self):
         try:
-            g = http_json(self.hub + "/gps", timeout=2)
+            r = http_json(self.hub + "/radar", timeout=0.45)
+            if r.get("alert"):
+                b = str(r.get("band") or r.get("alert") or "RADAR").upper()
+                fq = (" %.3f GHz" % float(r["freq_ghz"])) if r.get("freq_ghz") else ""
+                st = int(r.get("strength") or 0)
+                return "RADAR ALERT: %s%s (%d%%)" % (b, fq, st)
+        except Exception:
+            pass
+        return ""
+
+    def _inputs(self, poll_nav=True):
+        pos = None; dest = getattr(self, "_last_dest", None); note = ""; moving_mph = 0.0
+        try:
+            g = http_json(self.hub + "/gps", timeout=1.2)
             p = g.get("position") or {}
             if p.get("lat") is not None: pos = p; moving_mph = float(p.get("mph") or 0)
             else:
@@ -237,19 +296,45 @@ class MapStream(threading.Thread):
                     if r.get("lat") and abs(float(r["lat"])) > 0.01 and (best is None or (r.get("fix") or 0) > (best.get("fix") or 0)): best = r
                 if best: pos = {"lat": best["lat"], "lon": best["lon"], "mph": 0, "heading": best.get("heading") or best.get("course"), "stale": True}; note = "last known position (no fix)"
                 else: note = "no GPS fix"
-        except Exception as e:
-            note = "cyberdeck app offline"
-        try:
-            n = http_json(self.hub + "/nav", timeout=2)
-            if n.get("active") and n.get("dest_lat") is not None: dest = (float(n["dest_lat"]), float(n["dest_lon"]), n.get("dest") or "")
-            rt = n.get("route_t") if n.get("active") else None
-            if rt != self.route_t:
-                self.route_t = rt
-                self.route = [(float(a), float(b)) for a, b in (http_json(self.hub + "/gev/route", timeout=4).get("points") or [])] if rt else []
-            if not n.get("active"): self.route = []
         except Exception:
-            pass
-        return pos, dest, note, moving_mph
+            note = "cyberdeck app offline"
+        if poll_nav:
+            try:
+                n = http_json(self.hub + "/nav", timeout=1.5)
+                dest = (float(n["dest_lat"]), float(n["dest_lon"]), n.get("dest") or "") if (n.get("active") and n.get("dest_lat") is not None) else None
+                self._last_dest = dest
+                rt = n.get("route_t") if n.get("active") else None
+                if rt != self.route_t:
+                    self.route_t = rt
+                    self.route = [(float(a), float(b)) for a, b in (http_json(self.hub + "/gev/route", timeout=3).get("points") or [])] if rt else []
+                if not n.get("active"): self.route = []
+            except Exception:
+                pass
+        radar_alert = self._poll_radar_alert()
+        return pos, dest, note, moving_mph, radar_alert
+
+    def _poll_loop(self):
+        last_nav_t = 0.0
+        prev_sig = None
+        while not self._stop:
+            if not self._sock or not self.enabled:
+                time.sleep(0.25)
+                continue
+            now = time.time()
+            do_nav = (now - last_nav_t) >= 1.0
+            if do_nav: last_nav_t = now
+            st = self._inputs(poll_nav=do_nav)
+            with self._state_lock:
+                self._state = st
+            pos, dest, note, mph, radar_alert = st
+            sig = (round(float((pos or {}).get("lat") or 0), 5),
+                   round(float((pos or {}).get("lon") or 0), 5),
+                   round(float((pos or {}).get("heading") or 0), 1),
+                   bool(dest), self.route_t, note, radar_alert)
+            if sig != prev_sig:
+                prev_sig = sig
+                self._state_ev.set()
+            time.sleep(0.065 if (mph >= 1.5 or radar_alert) else 0.18)
 
     @staticmethod
     def external():
@@ -264,6 +349,7 @@ class MapStream(threading.Thread):
 
     def run(self):
         last_key = None; last_sent = 0; next_ping = 0
+        threading.Thread(target=self._poll_loop, daemon=True).start()
         while not self._stop:
             if self.external():
                 if self._sock: self.log("map: standing down, deck-display-map owns the map")
@@ -272,24 +358,30 @@ class MapStream(threading.Thread):
                 self._close(); self.status = "off"; time.sleep(1); continue
             if not self._sock and not self._connect():
                 time.sleep(3); continue
-            pos, dest, note, mph = self._inputs()
+            with self._state_lock:
+                pos, dest, note, mph, radar_alert = self._state
+            if pos is None and not note and last_sent == 0:
+                pos, dest, note, mph, radar_alert = self._inputs(poll_nav=True)
+                with self._state_lock:
+                    self._state = (pos, dest, note, mph, radar_alert)
             if pos: center = (float(pos["lat"]), float(pos["lon"])); self.last_center = center
             elif self.last_center: center = self.last_center
             elif dest: center = (dest[0], dest[1])
             else: center = DEFAULT_CENTER
             if self.zoom_auto: self.zoom = 16 if mph < 25 else 15 if mph < 50 else 14
             heading = (pos or {}).get("heading") if pos else None
-            key = (round(center[0], 5), round(center[1], 5), self.zoom, self.heading_up, round(float(heading or 0)), bool(dest), self.route_t, note, len(self.route))
+            key = (self.w, self.h, round(center[0], 5), round(center[1], 5), self.zoom, self.heading_up, round(float(heading or 0), 1), bool(dest), self.route_t, note, len(self.route), radar_alert)
             now = time.time()
-            if key != last_key or now - last_sent > 3:
+            if (key != last_key or now - last_sent > 3.0) and self._outq() <= 96 * 1024:
                 try:
-                    jpg = self.r.render(center, self.zoom, self.heading_up, float(heading) if heading is not None else None, self.route, dest, pos, note)
+                    jpg = self.r.render(center, self.zoom, self.heading_up, float(heading) if heading is not None else None, self.route, dest, pos, note, radar_alert=radar_alert)
                 except Exception as e:
-                    self.status = "render error: %s" % e; time.sleep(2); continue
-                if self._send(T_JPEG, jpg): self.frames += 1; last_sent = now; last_key = key
+                    self.status = "render error: %s" % e; time.sleep(1); continue
+                if self._send(T_JPEG, jpg): self.frames += 1; last_sent = time.time(); last_key = key
             elif now > next_ping:
                 self._send(T_PING); next_ping = now + 5
-            time.sleep(0.5 if mph >= 2 else 1.0)
+            self._state_ev.wait(timeout=0.066 if mph >= 1.5 else 0.25)
+            self._state_ev.clear()
 
 
 def main():

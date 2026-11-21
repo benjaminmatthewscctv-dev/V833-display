@@ -45,7 +45,7 @@ int  cam_motion(cam_t *c);
 int  cam_signal(cam_t *c);   /* 1 if analog input reports signal lock (tp9950) */
 int  cam_live(cam_t *c);     /* 1 if a frame arrived in the last ~1s */
 uint32_t cam_seq(cam_t *c);
-/* Pause/resume NV12->RGB conversion. Capture keeps streaming (so the sensor
+/* Pause/resume NV12->RGB conversion. Capture keeps streaming (so the senso
  * stays warm) but no CPU is spent converting while a pane is hidden. */
 void cam_set_enabled(cam_t *c, int on);
 int  cam_enabled(cam_t *c);

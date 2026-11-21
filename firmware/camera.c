@@ -17,6 +17,7 @@
 
 struct cam {
     char dev[48];
+    int is_front;               /* 1 = /dev/video0 (gc2083_mipi), 0 = /dev/video1 (tp9950 rear AV) */
     int ow, oh;                 /* output size */
     uint32_t *rgb[3];           /* triple buffer XRGB8888 */
     volatile int cur;           /* index of latest ready buffer, -1 none */
@@ -93,14 +94,21 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
             int sx = inset + (ox*vw)/ow; if (flip_h) sx = w - 1 - sx;
             int yv = Y[(size_t)sy*w + sx];
             int cx = sx & ~1;
-            int U = ((UV[(size_t)cy*w + cx] - 128) * sat256) >> 8;
-            int V = ((UV[(size_t)cy*w + cx + 1] - 128) * sat256) >> 8;
+            int u_raw = UV[(size_t)cy*w + cx] - 128;
+            int v_raw = UV[(size_t)cy*w + cx + 1] - 128;
+            /* attenuate chroma in deep shadows (yv < 28) so dark sensor noise stays neutral */
+            int c_scale = yv < 28 ? (yv * sat256) / 28 : sat256;
+            int U = (u_raw * c_scale) >> 8;
+            int V = (v_raw * c_scale) >> 8;
             int Cc = ylut[yv];
             int r = (298*Cc + 409*V + 128) >> 8;
             int g = (298*Cc - 100*U - 208*V + 128) >> 8;
             int b = (298*Cc + 516*U + 128) >> 8;
             r = clamp8(r); g = clamp8(g); b = clamp8(b);
-            if (yv > 40 && yv < 215) { sr += r; sg += g; sb += b; npx++; }   /* mid-tones only for AWB */
+            /* only accumulate well-lit, near-neutral pixels for gray-world AWB (reject colored LEDs/lights in dark scenes) */
+            if (yv >= 65 && yv <= 205 && u_raw > -32 && u_raw < 32 && v_raw > -32 && v_raw < 32) {
+                sr += r; sg += g; sb += b; npx++;
+            }
             /* apply 3-channel gray-world WB gains */
             int rr = clamp8((r*gr)>>8);
             int ggc = clamp8((g*gg)>>8);
@@ -112,28 +120,40 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
         }
     }
     (void)gi;
+    c->luma = (int)(lumaSum / ((long)ow * oh));            /* mean Y of the whole frame, 0..255 */
     /* update WB gains from gray-world of THIS frame (applied next frame):
-     * normalise each channel toward the overall gray average. */
-    if (c->prm.wb_auto && npx>200 && sr>0 && sg>0 && sb>0){
-        long long gray = ((long long)sr + sg + sb) / 3;   /* 64-bit: gray<<8 overflowed 32-bit long on ARM and pinned the gains at the minimum */
-        int ngr = (int)((gray * 256) / sr);
-        int ngg = (int)((gray * 256) / sg);
-        int ngb = (int)((gray * 256) / sb);
-        if (ngr<64) ngr=64; if (ngr>2048) ngr=2048;
-        if (ngg<64) ngg=64; if (ngg>2048) ngg=2048;
-        if (ngb<64) ngb=64; if (ngb>2048) ngb=2048;
-        /* the per-frame gray-world estimate is noisy (the mid-tone pixel set changes every frame, more so while AE is
-         * still stepping), and a 3/4 blend chased it: visible colour flicker at dusk / indoor light. Track it slowly:
-         * ignore changes under 3 %, move 1/16 of the way per frame, never more than 2 % per frame. */
-        int *cg[3] = { &c->gr, &c->gg, &c->gb }; int ng[3] = { ngr, ngg, ngb };
-        for (int k = 0; k < 3; k++) {
-            int cur = *cg[k], d = ng[k] - cur, lim = cur / 50 + 1;          /* 2 % of the current gain */
-            if (d > -(cur * 3 / 100) && d < cur * 3 / 100) continue;         /* dead band: 3 % */
-            d /= 16; if (d > lim) d = lim; if (d < -lim) d = -lim; if (!d) d = ng[k] > cur ? 1 : -1;
-            *cg[k] = cur + d;
+     * normalise each channel toward the overall gray average in bright/daylight scenes;
+     * in low light (luma < 65 or too few neutral mid-tones), relax smoothly back to neutral 256 (100%). */
+    if (c->prm.wb_auto) {
+        if (c->luma >= 65 && npx > (ow * oh) / 5 && sr > 0 && sg > 0 && sb > 0) {
+            long long gray = ((long long)sr + sg + sb) / 3;
+            int ngr = (int)((gray * 256) / sr);
+            int ngg = (int)((gray * 256) / sg);
+            int ngb = (int)((gray * 256) / sb);
+            /* clamp auto-WB range to +-15% (218..294) to prevent extreme magenta/green casts */
+            if (ngr < 218) ngr = 218; if (ngr > 294) ngr = 294;
+            if (ngg < 218) ngg = 218; if (ngg > 294) ngg = 294;
+            if (ngb < 218) ngb = 218; if (ngb > 294) ngb = 294;
+            int *cg[3] = { &c->gr, &c->gg, &c->gb }; int ng[3] = { ngr, ngg, ngb };
+            for (int k = 0; k < 3; k++) {
+                int cur = *cg[k], d = ng[k] - cur;
+                if (d > -8 && d < 8) continue;             /* ~3% deadband */
+                *cg[k] = cur + (d > 0 ? 1 : -1);           /* at most 1 step (~0.4%) per frame */
+            }
+            /* normalize sum to 3*256 so WB never pumps overall scene luminance */
+            int sum = c->gr + c->gg + c->gb;
+            if (sum > 0 && sum != 768) {
+                c->gr = (c->gr * 768 + sum / 2) / sum;
+                c->gg = (c->gg * 768 + sum / 2) / sum;
+                c->gb = 768 - c->gr - c->gg;
+            }
+        } else {
+            /* low light: relax WB gains back to neutral (256/256/256 = 100/100/100) to prevent low-light flashing */
+            if (c->gr > 256) c->gr--; else if (c->gr < 256) c->gr++;
+            if (c->gg > 256) c->gg--; else if (c->gg < 256) c->gg++;
+            if (c->gb > 256) c->gb--; else if (c->gb < 256) c->gb++;
         }
     }
-    c->luma = (int)(lumaSum / ((long)ow * oh));            /* mean Y of the whole frame, 0..255 */
     /* motion: mean abs diff of grid luma vs prev */
     long md=0; int gN=GRID_W*GRID_H;
     for (int i=0;i<gN;i++){
@@ -145,55 +165,97 @@ static void convert_nv12(struct cam *c, const uint8_t *buf, int w, int h, int pa
     c->motion = m>100?100:m;
 }
 
-/* one AE step (~4 Hz): aim for a mid-grey scene, exposure first, gain only when exposure is pinned.
- * Steps are multiplicative (x0.75 / x1.3) so bright daylight converges within ~2 s. */
-#define AE_TARGET 105
-#define AE_EXP_CAP 18000             /* ~one 1080p frame in lines*16: exposure is preferred up to here, gain beyond */
+/* one AE step (~2 Hz): aim for a mid-grey scene in daylight and a clean, non-flashing low-light target at night.
+ * Exposure is preferred up to AE_EXP_CAP (~1 frame), then moderate analog gain up to AE_GAIN_CAP.
+ * When stepping down (scene brighter), shed elevated gain FIRST before reducing exposure time. */
+#define AE_TARGET_DAY 96
+#define AE_TARGET_LOW 56
+#define AE_EXP_CAP    18000          /* ~one 1080p frame in lines*16 */
+#define AE_GAIN_CAP   96             /* 6x analog gain ceiling (16 = 1x) to avoid low-light noise/flash hunting */
 /* Allwinner vin private ioctl the stock ISP library uses on the sensor subdev
  * ("set sensor exp gain, exp_val, gain_val, r_gain, b_gain"): _IOWR('V', 0xfd, 16 bytes) = 0xc01056fd
- * as found in the stock sdvcam binary. exp_val = lines*16, gain_val = analog gain*16. */
+ * as found in the stock sdvcam binary. exp_val = lines*16, gain_val = analog gain*16, r_gain/b_gain = 256 (1.0x). */
 #define VIDIOC_VIN_SENSOR_EXP_GAIN 0xc01056fd
 struct vin_exp_gain { int exp_val, gain_val, r_gain, b_gain; };
-static void sensor_exp_gain(struct cam *c, int exp, int gain)
+static void apply_sensor_exp_gain(struct cam *c, int fd, int exp, int gain)
 {
-    if (c->sd_fd < 0) return;
-    struct vin_exp_gain eg = { exp, gain, 0, 0 };
-    if (xioctl(c->sd_fd, VIDIOC_VIN_SENSOR_EXP_GAIN, &eg) < 0 && (c->ae_frames % 120) == 0)
-        blog("cam %s: VIN_SENSOR_EXP_GAIN failed (%d)", c->dev, errno);
+    if (c->sd_fd >= 0) {
+        struct vin_exp_gain eg = { exp, gain, 256, 256 };
+        if (xioctl(c->sd_fd, VIDIOC_VIN_SENSOR_EXP_GAIN, &eg) < 0 && (c->ae_frames % 120) == 0)
+            blog("cam %s: VIN_SENSOR_EXP_GAIN failed (%d)", c->dev, errno);
+        if (exp != c->exp_cur) {
+            struct v4l2_control cv = { .id = V4L2_CID_EXPOSURE, .value = exp };
+            (void)xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv);
+        }
+        if (gain != c->gain_cur) {
+            struct v4l2_control cv = { .id = V4L2_CID_GAIN, .value = gain };
+            (void)xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv);
+        }
+    }
+    if (fd >= 0) {
+        if (exp != c->exp_cur && c->ae_exp_id) {
+            struct v4l2_control cv = { .id = c->ae_exp_id, .value = exp };
+            (void)xioctl(fd, VIDIOC_S_CTRL, &cv);
+        }
+        if (gain != c->gain_cur && c->ae_gain_id) {
+            struct v4l2_control cv = { .id = c->ae_gain_id, .value = gain };
+            (void)xioctl(fd, VIDIOC_S_CTRL, &cv);
+        }
+    }
+    c->exp_cur = exp;
+    c->gain_cur = gain;
 }
+
 static void cam_ae_step(struct cam *c, int fd)
 {
-    int l = c->luma, hi = AE_TARGET + 18, lo = AE_TARGET - 18;
+    int l = c->luma;
     int ne = c->exp_cur, ng = c->gain_cur;
+    int low_light = (ne >= AE_EXP_CAP || ng > c->gain_min);
+    int target = low_light ? AE_TARGET_LOW : AE_TARGET_DAY;
+    int lo     = low_light ? 38 : 72;
+    int hi     = low_light ? 90 : 120;
+    int gmax   = c->gain_max < AE_GAIN_CAP ? c->gain_max : AE_GAIN_CAP;
+
     if (l <= hi && l >= lo) {
         /* in band: trade gain for exposure time (less noise) while exposure is under one frame, slowly */
         if (c->ae_gain_id && ng > c->gain_min && ne < AE_EXP_CAP) {
             int ng2 = ng * 92 / 100; if (ng2 < c->gain_min) ng2 = c->gain_min;
             int ne2 = (int)((long long)ne * ng / ng2); if (ne2 > AE_EXP_CAP) ne2 = AE_EXP_CAP;
-            sensor_exp_gain(c, ne2, ng2); c->exp_cur = ne2; c->gain_cur = ng2;
+            apply_sensor_exp_gain(c, fd, ne2, ng2);
         }
         return;
     }
-    /* proportional: the change is a fraction of the error, never more than 10 % per step (a sensor applies a new exposure
-     * one or two frames later; big multiplicative jumps overshoot and the picture pumps bright / dark) */
-    int pct = (AE_TARGET - l) * 100 / (l > 0 ? l : 1);                       /* % change of light needed */
-    if (pct > 10) pct = 10; if (pct < -10) pct = -10;
-    if (l > 235) pct = -20;                                                    /* blown out: a bigger step down is safe */
+    int pct = (target - l) * 100 / (l > 4 ? l : 4);
+    if (pct > 10) pct = 10;
+    if (pct < -10) pct = -10;
+    if (l > 200) pct = -25;          /* fast step-down recovery from bright headlights / overexposure */
+    else if (l > 150 && low_light) pct = -18;
+
     if (pct < 0) {
-        if (ne > c->exp_min) { ne = ne * (100 + pct) / 100; if (ne < c->exp_min) ne = c->exp_min; }
-        else if (c->ae_gain_id && ng > c->gain_min) { ng = ng * (100 + pct) / 100; if (ng < c->gain_min) ng = c->gain_min; }
+        /* step down: shed analog gain back to gain_min FIRST before reducing exposure time */
+        if (c->ae_gain_id && ng > c->gain_min) {
+            ng = ng * (100 + pct) / 100;
+            if (ng == c->gain_cur) ng--;
+            if (ng < c->gain_min) ng = c->gain_min;
+        } else if (ne > c->exp_min) {
+            ne = ne * (100 + pct) / 100;
+            if (ne == c->exp_cur) ne--;
+            if (ne < c->exp_min) ne = c->exp_min;
+        }
     } else {
-        if (ne < AE_EXP_CAP) { ne = ne * (100 + pct) / 100 + 1; if (ne > AE_EXP_CAP) ne = AE_EXP_CAP; }
-        else if (c->ae_gain_id && ng < c->gain_max) { ng = ng * (100 + pct) / 100 + 1; if (ng > c->gain_max) ng = c->gain_max; }
-        else if (ne < c->exp_max) { ne = ne * (100 + pct) / 100 + 1; if (ne > c->exp_max) ne = c->exp_max; }
+        /* step up: increase exposure up to AE_EXP_CAP first, then analog gain up to gmax */
+        if (ne < AE_EXP_CAP) {
+            ne = ne * (100 + pct) / 100 + 1;
+            if (ne > AE_EXP_CAP) ne = AE_EXP_CAP;
+        } else if (c->ae_gain_id && ng < gmax) {
+            ng = ng * (100 + pct) / 100 + 1;
+            if (ng > gmax) ng = gmax;
+        }
     }
-    if (pct < 0 && ne == c->exp_cur && ne > c->exp_min) ne--;                 /* integer floor: always make progress */
-    if (ne != c->exp_cur || ng != c->gain_cur) sensor_exp_gain(c, ne, ng);
-    if (ne != c->exp_cur && c->sd_fd >= 0) { struct v4l2_control cv; cv.id = V4L2_CID_EXPOSURE; cv.value = ne; xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv); }
-    if (ng != c->gain_cur && c->sd_fd >= 0) { struct v4l2_control cv; cv.id = V4L2_CID_GAIN; cv.value = ng; xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv); }
-    if (ne != c->exp_cur) { struct v4l2_control cv; cv.id = c->ae_exp_id; cv.value = ne; if (xioctl(fd, VIDIOC_S_CTRL, &cv) == 0) c->exp_cur = ne; else if ((c->ae_frames % 60) == 0) blog("cam %s: exposure S_CTRL %d failed (%d)", c->dev, ne, errno); }
-    if ((c->ae_frames % 120) == 0) blog("cam %s: AE luma %d exp %d gain %d", c->dev, l, c->exp_cur, c->gain_cur);
-    if (ng != c->gain_cur) { struct v4l2_control cv; cv.id = c->ae_gain_id; cv.value = ng; if (xioctl(fd, VIDIOC_S_CTRL, &cv) == 0) c->gain_cur = ng; }
+    if (ne != c->exp_cur || ng != c->gain_cur) {
+        apply_sensor_exp_gain(c, fd, ne, ng);
+    }
+    if ((c->ae_frames % 120) == 0) blog("cam %s: AE luma %d exp %d gain %d wb %d/%d/%d", c->dev, l, c->exp_cur, c->gain_cur, c->gr * 100 / 256, c->gg * 100 / 256, c->gb * 100 / 256);
 }
 
 static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
@@ -233,54 +295,50 @@ static int setup_stream(struct cam *c, int fd, int *pw, int *ph, int *ppadH)
         }
         if (!nctl) blog("cam %s: no V4L2 controls", c->dev);
     }
-    /* AE controls */
+    /* AE controls: ONLY on the front CMOS sensor (/dev/video0 -> /dev/v4l-subdev0).
+     * Never let /dev/video1 (tp9950 rear analog decoder) open /dev/v4l-subdev0 and clobber the front sensor! */
     c->ae_exp_id = c->ae_gain_id = 0;
-    { const int exp_ids[] = { V4L2_CID_EXPOSURE, V4L2_CID_EXPOSURE_ABSOLUTE };
-      const int gain_ids[] = { V4L2_CID_GAIN, V4L2_CID_ANALOGUE_GAIN };
-      for (int i = 0; i < 2 && !c->ae_exp_id; i++) {
-          struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = exp_ids[i];
-          if (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 && !(q.flags & V4L2_CTRL_FLAG_DISABLED) && q.maximum > q.minimum) {
-              c->ae_exp_id = q.id; c->exp_min = q.minimum; c->exp_max = q.maximum;
-              struct v4l2_control cv; cv.id = q.id; c->exp_cur = xioctl(fd, VIDIOC_G_CTRL, &cv) == 0 ? cv.value : q.default_value;
-          }
-      }
-      for (int i = 0; i < 2 && !c->ae_gain_id; i++) {
-          struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = gain_ids[i];
-          if (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 && !(q.flags & V4L2_CTRL_FLAG_DISABLED) && q.maximum > q.minimum) {
-              c->ae_gain_id = q.id; c->gain_min = q.minimum; c->gain_max = q.maximum;
-              struct v4l2_control cv; cv.id = q.id; c->gain_cur = xioctl(fd, VIDIOC_G_CTRL, &cv) == 0 ? cv.value : q.default_value;
-          }
-      }
-      struct v4l2_queryctrl qa; memset(&qa, 0, sizeof qa); qa.id = V4L2_CID_EXPOSURE_AUTO;
-      if (xioctl(fd, VIDIOC_QUERYCTRL, &qa) == 0) { struct v4l2_control cv; cv.id = V4L2_CID_EXPOSURE_AUTO; cv.value = V4L2_EXPOSURE_MANUAL; xioctl(fd, VIDIOC_S_CTRL, &cv); }
-      c->ae_frames = 0;
-      c->sd_fd = -1;
-      for (int i = 0; i < 8 && c->sd_fd < 0 && c->ae_exp_id; i++) {
-          char sdp[32]; snprintf(sdp, sizeof sdp, "/dev/v4l-subdev%d", i);
-          int sfd = open(sdp, O_RDWR | O_CLOEXEC); if (sfd < 0) continue;
-          struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = V4L2_CID_EXPOSURE;
-          struct v4l2_control cv; cv.id = V4L2_CID_GAIN;
-          if (xioctl(sfd, VIDIOC_QUERYCTRL, &q) == 0 && q.maximum > q.minimum) {
-              int g = xioctl(sfd, VIDIOC_G_CTRL, &cv) == 0 ? cv.value : -1;
-              blog("cam %s: subdev %s has exposure [%d..%d], gain cur %d", c->dev, sdp, q.minimum, q.maximum, g);
-              c->sd_fd = sfd;
-          } else close(sfd);
-      }
-      /* the driver reports 0 for a control that was never set: seed a daylight-ish start and push it,
-       * the loop below then walks it to the scene (exposure unit on Allwinner sensors ~ lines*16) */
-      if (c->ae_exp_id) {
-          c->exp_cur = c->exp_max / 256 > 4000 ? 4000 : c->exp_max / 4; if (c->exp_cur < c->exp_min) c->exp_cur = c->exp_min;
-          struct v4l2_control cv; cv.id = c->ae_exp_id; cv.value = c->exp_cur; if (xioctl(fd, VIDIOC_S_CTRL, &cv) < 0) blog("cam %s: exposure S_CTRL failed (%d)", c->dev, errno);
-          if (c->sd_fd >= 0) { cv.id = V4L2_CID_EXPOSURE; if (xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv) < 0) blog("cam %s: subdev exposure S_CTRL failed (%d)", c->dev, errno); }
-      }
-      if (c->ae_gain_id) {
-          c->gain_cur = c->gain_min;
-          struct v4l2_control cv; cv.id = c->ae_gain_id; cv.value = c->gain_cur; if (xioctl(fd, VIDIOC_S_CTRL, &cv) < 0) blog("cam %s: gain S_CTRL failed (%d)", c->dev, errno);
-          if (c->sd_fd >= 0) { cv.id = V4L2_CID_GAIN; xioctl(c->sd_fd, VIDIOC_S_CTRL, &cv); }
-      }
-      if (c->ae_exp_id) sensor_exp_gain(c, c->exp_cur, c->gain_cur > 0 ? c->gain_cur : 16);
-      blog("cam %s: AE %s exp 0x%x [%d..%d] cur %d, gain 0x%x [%d..%d] cur %d", c->dev, c->ae_exp_id ? "on" : "unavailable",
-           c->ae_exp_id, c->exp_min, c->exp_max, c->exp_cur, c->ae_gain_id, c->gain_min, c->gain_max, c->gain_cur);
+    c->ae_frames = 0;
+    c->sd_fd = -1;
+    if (c->is_front) {
+        const int exp_ids[] = { V4L2_CID_EXPOSURE, V4L2_CID_EXPOSURE_ABSOLUTE };
+        const int gain_ids[] = { V4L2_CID_GAIN, V4L2_CID_ANALOGUE_GAIN };
+        for (int i = 0; i < 2 && !c->ae_exp_id; i++) {
+            struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = exp_ids[i];
+            if (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 && !(q.flags & V4L2_CTRL_FLAG_DISABLED) && q.maximum > q.minimum) {
+                c->ae_exp_id = q.id; c->exp_min = q.minimum; c->exp_max = q.maximum;
+                struct v4l2_control cv; cv.id = q.id; c->exp_cur = xioctl(fd, VIDIOC_G_CTRL, &cv) == 0 ? cv.value : q.default_value;
+            }
+        }
+        for (int i = 0; i < 2 && !c->ae_gain_id; i++) {
+            struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = gain_ids[i];
+            if (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 && !(q.flags & V4L2_CTRL_FLAG_DISABLED) && q.maximum > q.minimum) {
+                c->ae_gain_id = q.id; c->gain_min = q.minimum; c->gain_max = q.maximum;
+                struct v4l2_control cv; cv.id = q.id; c->gain_cur = xioctl(fd, VIDIOC_G_CTRL, &cv) == 0 ? cv.value : q.default_value;
+            }
+        }
+        struct v4l2_queryctrl qa; memset(&qa, 0, sizeof qa); qa.id = V4L2_CID_EXPOSURE_AUTO;
+        if (xioctl(fd, VIDIOC_QUERYCTRL, &qa) == 0) {
+            struct v4l2_control cv = { .id = V4L2_CID_EXPOSURE_AUTO, .value = V4L2_EXPOSURE_MANUAL };
+            (void)xioctl(fd, VIDIOC_S_CTRL, &cv);
+        }
+        int sfd = open("/dev/v4l-subdev0", O_RDWR | O_CLOEXEC);
+        if (sfd >= 0) {
+            struct v4l2_queryctrl q; memset(&q, 0, sizeof q); q.id = V4L2_CID_EXPOSURE;
+            if (xioctl(sfd, VIDIOC_QUERYCTRL, &q) == 0 && q.maximum > q.minimum) {
+                blog("cam %s: subdev /dev/v4l-subdev0 has exposure [%d..%d]", c->dev, q.minimum, q.maximum);
+                c->sd_fd = sfd;
+            } else close(sfd);
+        }
+        int init_exp  = c->exp_max / 256 > 8000 ? 8000 : 4000;
+        if (init_exp < c->exp_min) init_exp = c->exp_min;
+        int init_gain = c->gain_min > 0 ? c->gain_min : 16;
+        c->exp_cur = -1; c->gain_cur = -1;
+        apply_sensor_exp_gain(c, fd, init_exp, init_gain);
+        blog("cam %s: AE %s exp 0x%x [%d..%d] cur %d, gain 0x%x [%d..%d] cur %d", c->dev, c->ae_exp_id ? "on" : "unavailable",
+             c->ae_exp_id, c->exp_min, c->exp_max, c->exp_cur, c->ae_gain_id, c->gain_min, c->gain_max, c->gain_cur);
+    } else {
+        blog("cam %s: AE disabled (rear analog decoder)", c->dev);
     }
     *pw=w; *ph=h; *ppadH=padH;
     return 0;
@@ -319,7 +377,7 @@ static void *cam_thread(void *arg)
         }
 
         uint32_t last_conv = 0, last_sig = 0;
-        const uint32_t MIN_INTERVAL = 80;   /* ~12fps cap: drop extra frames cheaply */
+        const uint32_t MIN_INTERVAL = 50;   /* ~20fps cap: smooth camera preview while leaving CPU headroom */
         while (c->run){
             struct v4l2_buffer buf; struct v4l2_plane pl; memset(&buf,0,sizeof buf); memset(&pl,0,sizeof pl);
             buf.type=type; buf.memory=V4L2_MEMORY_MMAP; buf.length=1; buf.m.planes=&pl;
@@ -344,8 +402,11 @@ static void *cam_thread(void *arg)
                 convert_nv12(c, map[buf.index], w, h, padH, c->rgb[back]);
                 c->cur = back; c->seq++;
                 c->last_ms = t; c->live = 1;
-                /* luma Schmitt trigger: need >18 to arm, <10 to drop (anti-flicker) */
-                if (c->luma > 18) c->luma_ok = 1; else if (c->luma < 10) c->luma_ok = 0;
+                /* front MIPI sensor is hardwired on the PCB and never loses signal;
+                 * rear analog decoder uses a low Schmitt trigger (>6 to arm, <2 to drop) + V4L2_IN_ST_NO_SIGNAL */
+                if (c->is_front) c->luma_ok = 1;
+                else if (c->luma > 6) c->luma_ok = 1;
+                else if (c->luma < 2) c->luma_ok = 0;
                 if (c->ae_exp_id && c->ae_on && (++c->ae_frames % 6) == 0) cam_ae_step(c, fd);
             }
             xioctl(fd,VIDIOC_QBUF,&buf);   /* always requeue to keep stream flowing */
@@ -363,7 +424,10 @@ cam_t *cam_open(const char *dev, int ow, int oh)
     struct cam *c = calloc(1,sizeof *c);
     if(!c) return NULL;
     strncpy(c->dev,dev,sizeof(c->dev)-1);
-    c->ow=ow; c->oh=oh; c->cur=-1; c->run=1; c->gr=256; c->gg=256; c->gb=256; c->sig_ok=1; c->enabled=1; c->ae_on=(strstr(dev,"video0")!=NULL);   /* AE: the sensor only; the rear is an AV decoder */ cam_params_default(&c->prm); c->prm_gen=1; c->lut_gen=0;
+    c->is_front = (strstr(dev,"video0")!=NULL);
+    c->ow=ow; c->oh=oh; c->cur=-1; c->run=1; c->gr=256; c->gg=256; c->gb=256;
+    c->sig_ok=1; c->luma_ok=c->is_front; c->enabled=1; c->ae_on=c->is_front;
+    cam_params_default(&c->prm); c->prm_gen=1; c->lut_gen=0;
     for(int i=0;i<3;i++){ c->rgb[i]=calloc((size_t)ow*oh,4); if(!c->rgb[i]){ cam_close(c); return NULL; } }
     c->prevY = calloc(GRID_W*GRID_H,1);
     if(pthread_create(&c->th,NULL,cam_thread,c)!=0){ cam_close(c); return NULL; }
@@ -408,9 +472,13 @@ void cam_params_default(cam_params_t *p)
 void cam_set_params(cam_t *c, const cam_params_t *p)
 {
     if (!c || !p) return;
+    int wb_reset = (p->wb_auto != c->prm.wb_auto) || (!p->wb_auto) || (p->gain_r == 100 && p->gain_g == 100 && p->gain_b == 100);
     c->prm = *p;
     if (c->prm.contrast < 50) c->prm.contrast = 50; if (c->prm.contrast > 200) c->prm.contrast = 200;
     if (c->prm.sat < 0) c->prm.sat = 0; if (c->prm.sat > 200) c->prm.sat = 200;
+    if (wb_reset) {
+        c->gr = 256; c->gg = 256; c->gb = 256;
+    }
     c->prm_gen++;
 }
 void cam_get_auto_gains(cam_t *c, int *r, int *g, int *b)

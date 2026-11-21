@@ -158,7 +158,7 @@ static VideoPicture *vd_decode_h264(vd_t *v, int flags, const uint8_t *data, int
         if (len > (int)sizeof v->csd) { *err = 4; return NULL; }
         int same = v->inited && v->codec == 2 && v->csd_len == len && !memcmp(v->csd, data, len);
         memcpy(v->csd, data, len); v->csd_len = len;
-        if (!same) { if (v->inited) vd_close(v); if (vd_open_codec(v, 2) != 0) { *err = 1; return NULL; } v->waiting_key = 1; v->open_seq = v->seq; v->first_logged = 0; v->aud = access("/mnt/sd/bimo/vdec/aud", F_OK) == 0; logline("h264: delimiter packets %s", v->aud ? "on" : "off"); logline("h264: stream config %d bytes, decoder open", len); }
+        if (!same) { if (v->inited) vd_close(v); if (vd_open_codec(v, 2) != 0) { *err = 1; return NULL; } v->waiting_key = 1; v->open_seq = v->seq; v->first_logged = 0; v->aud = access("/mnt/sd/bimo/vdec/no_aud", F_OK) != 0; logline("h264: delimiter packets %s", v->aud ? "on" : "off"); logline("h264: stream config %d bytes, decoder open", len); }
         return NULL;
     }
     if (!v->inited || v->codec != 2) return NULL;              /* no config yet: nothing to decode with */

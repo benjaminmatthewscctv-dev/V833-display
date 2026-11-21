@@ -4,6 +4,7 @@
 #define BIMO_AUDIO_H
 #include <stdint.h>
 void audio_init(void);                        /* set codec controls on card 0; safe no-op on failure */
+void audio_apply_route(void);                 /* immediately apply spk_en / codec switch for g_cfg.audio_out */
 void audio_set_volume(int pct);               /* 0..100 -> 'digital volume' */
 /* Queue a tone (Hz, ms, 0..100 gain). Non-blocking; played by a worker thread.
  * freq 0 = silence gap. Up to 16 queued segments (e.g. radar alert pattern). */

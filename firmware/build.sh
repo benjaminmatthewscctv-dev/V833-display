@@ -12,7 +12,9 @@ STRIP="$(dirname "$CC")/arm-none-linux-gnueabihf-strip.exe"
 echo "CC = $CC"
 OBJ="$HERE/obj"; mkdir -p "$OBJ"
 
-CFLAGS="-I$HERE -I$ROOT/build -O2 -g -funwind-tables -ffunction-sections -fdata-sections -Wall -Wno-unused-function -Wno-misleading-indentation \
+LVCFLAGS="-I$HERE -I$ROOT/build -O2 -g -funwind-tables -ffunction-sections -fdata-sections -Wall -Wno-unused-function -Wno-misleading-indentation \
+ -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -DLV_CONF_INCLUDE_SIMPLE"
+CFLAGS="-I$HERE -I$ROOT/build -O2 -ftree-vectorize -g -funwind-tables -ffunction-sections -fdata-sections -Wall -Wno-unused-function -Wno-misleading-indentation \
  -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -DLV_CONF_INCLUDE_SIMPLE"
 LDFLAGS="-static -Wl,--gc-sections -lm -lpthread"
 
@@ -24,7 +26,7 @@ if [ ! -f "$OBJ/liblvgl.a" ] || [ "$HERE/lv_conf.h" -nt "$OBJ/liblvgl.a" ]; then
   n=0
   for s in "${LVSRC[@]}"; do
     o="$OBJ/lv_$(echo "${s#$LVGL/src/}" | tr '/' '_' | sed 's/\.c$/.o/')"
-    "$CC" $CFLAGS -w -c "$s" -o "$o" &
+    "$CC" $LVCFLAGS -w -c "$s" -o "$o" &
     n=$((n+1)); if [ $((n % 8)) -eq 0 ]; then wait; fi
   done
   wait
