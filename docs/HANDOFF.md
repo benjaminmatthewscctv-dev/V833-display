@@ -513,6 +513,74 @@ Seen and left alone: the front camera's auto-exposure hunts in this light (luma 
 then back; it was doing that under 1.1.0 too), and USB NCM to whatever Windows host the display is plugged into still
 logs "Wrong NDP SIGN".
 
+## 8q. 1.4.1 + deck side: a sharp map, true colours, the last known position (2026-11-22; flashed)
+
+Benjamin: "when the map pulls up it looks a little fuzzy and some of the colour scheme", keep the GPS pin at the last known
+location, and a destination typed without a fix should show the whole route until the GPS locks. Most of this is on the
+cyberdeck, not in the display. **The deployed files on deckhub are the source of truth** (the copies in `D:\salavage\AI-Cyberdeck`
+and `D:\salavage\gods-eye-view` are older); what changed there is kept as diffs in `docs/deck-side-20261122/`, and every changed
+file on the Pi has a `*.bak-<what>-1122` copy beside it.
+
+What the display's map really is: `display_map.py` (service `deck-display-map`) loads `http://127.0.0.1:8130/?kiosk=map&...&engine=maplibre`,
+so the picture is **`~/cyberdeck/deckmap/deckmap.html` (MapLibre, 2D satellite)**, not the Cesium globe. `deck/follow.js` only
+matters when `engine=maplibre` is taken off the page URL. The live config is `~/.config/cyberdeck/config.yaml` (`display:`),
+not `~/cyberdeck/cyberdeck.yaml`.
+
+**Why it was fuzzy (measured, not guessed):**
+- `wf-recorder -p qscale=N` does nothing. 6, 3, 2 and no option give the same stream: ffmpeg's mjpeg encoder ran on its default
+  bitrate and settled at ~37 KB a frame however detailed the picture (the first frames are sharp, then it sinks). `display_map.py`
+  now passes `qmin=N qmax=N`, which is honoured (1136x720 satellite: N=7 110 KB, 5 145 KB, 3 212 KB, 2 280 KB). `wf_qscale: 5`,
+  `max_kb: 200`. Sharpness on the panel (mean luma gradient) went 14.9 -> 19.8 of 20.9 rendered; decode 13 -> 27 ms a frame,
+  at most ~2.5 frames/s on the 2D map.
+- A picture that stands still makes wf-recorder emit nothing at all, so the "3 s keepalive" never ran. Now, 1.2 s after the last
+  recorder frame, the output is captured with grim and sent once per change as a q90 still (<= 320 KB, PSNR 37 dB end to end),
+  and every 10 s after that. This also fixes a frame of the wrong size being left on the display after the output was re-moded.
+- `deckmap.html`: `SAT_TILE_PX = 181` (was 256) makes MapLibre fetch one tile level deeper sooner, so the imagery is never
+  enlarged at the middle of the view (about twice the tiles; `?tilepx=256` on `/deckmap` = old behaviour).
+
+**Why the colours were off:** fitted from a `--vdec-dump` (src.nv12 -> dst.argb), the video engine + G2D convert as
+**limited-range BT.709** (R = 1.167 Y + 1.75 Cr - 19.7, G = 1.162 Y - 0.21 Cb - 0.526 Cr, B = 1.162 Y + 2.076 Cb), while a JPEG
+is full-range BT.601: blacks crushed, ~16 % more contrast and saturation, greens shifted. Nothing in the G2D job selects another
+matrix, so the deck now sends what the display expects: `display.yuv: bt709-tv` (default) =
+`wf-recorder -x yuv420p -p strict=unofficial -F scale=out_color_matrix=bt709:out_range=tv`, and the grim stills are converted
+to that YCbCr by hand (numpy) and saved as YCbCr. End to end, block means: panel = 0.995..1.000 x rendered, offset -0.5..-2.
+`display.yuv: jpeg` gives the old standard-JPEG colour. Phone mirroring (H.264, already limited range) is untouched.
+The display's software JPEG fallback (no video engine) would show these frames slightly washed out.
+
+**The last known position and the route overview:**
+- `nav.py`: every fix is remembered (`~/.config/cyberdeck/last_fix.json`, written at most every 20 s moving / 5 min parked,
+  loaded at start). `/gev/pos` without a fix carries `last: {lat, lon, heading, age_s}` and `route_provisional`. `go()` looks the
+  place up near the last known position and plans a **provisional** route from it (status "waiting for GPS", step text
+  "Route from the last known position", eta = the drive time); `tick()` plans the real route on the first fix.
+  `/gev/route` adds `dest_lat`, `dest_lon`, `provisional`. The file was seeded once from the start of the 2 Nov route (the newest
+  position the deck had on record); the next real fix replaces it.
+- `geocode()`: a chain name ("Publix") came back from Nominatim as a handful of matches anywhere in the country and the nearest
+  was 470 km away. When the nearest is over 60 km off, Photon (which is told the position) is asked too and the nearer wins.
+- `deckmap.html`: no fix = the pin stays where the deck last was, grey, "last known position", the view parked over it (north up,
+  straight down, zoom 15.5), pill "NO GPS FIX" (top left on the kiosk: the display's close button covers the top right).
+  The pin is no longer drawn at the map's built-in start point when there has never been a fix. Provisional route + no fix =
+  the whole route with `fitBounds`, a red destination marker, pill "ROUTE OVERVIEW - waiting for GPS"; the first fix hands the
+  camera back to the chase view. A fix lost on the way keeps the view where it was (tunnel) and only greys the pin.
+- `follow.js` (Cesium) has the same behaviour, checked by taking `engine=maplibre` off the page for a few minutes, plus
+  `?rs=` now only applies while moving (`?rs_still=`, default 1, when standing). In chase / top mode the camera is held over the
+  pin without a fix (a posted view used to carry it off); `free` leaves it alone. Not changed: the globe page re-renders at
+  12 fps while parked without a fix, with the old script too.
+- `display_map.py`: the frozen-page watchdog (chromium restart after 45 s without change) no longer counts a route that is
+  waiting for GPS as "guiding".
+
+**Display firmware 1.4.1** (`mirror.c`, `view_deck.c`; 1,022,588 bytes, flashed from deckhub, `PONG ver=1.4.1`):
+- The newest JPEG frame that arrives while its source is not on screen is kept (not decoded: the idle display stays idle) and
+  decoded the moment the view opens (`show_held()`, <= 512 KB a source, one decode lock shared with the H.264 path). The MAP view
+  used to open on the picture it had decoded the time before.
+- `mirror_announce_output()` no longer tells the map renderer the MIRROR view's canvas: MAP -> MIRROR re-moded the deck's page to
+  1424x544 and back (two reloads).
+- HOME's NAVIGATE tile says "Waiting for GPS" instead of "On route" for a provisional route.
+- Measured after: HOME 1.3 % CPU, MAP at rest 1.1 %, 46 C.
+
+Not done / to watch on the road: the first real fix after a provisional route (replan + hand-over to the chase view) was only
+exercised by reading the code, there was no fix indoors; 145 KB frames while driving are ~3 Mbit/s on BIMO-NAV, drop to
+`wf_qscale: 7` if the audio stutters; `~/bimo/bimo-update.py` on the Pi is still the old tool (no `--shot`).
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send

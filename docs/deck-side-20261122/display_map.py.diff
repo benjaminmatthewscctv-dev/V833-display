@@ -1,0 +1,125 @@
+--- a/display_map.py (deck, before)
++++ b/display_map.py (deck, 2026-11-22)
+@@ -35,10 +35,13 @@
+ _cfg_fps = float(CFG.get("fps") or 24)
+ FPS = max(1.0, min(30.0, _cfg_fps))   # honor the configured fps (a lower value saves CPU/power); no silent floor to 24
+ QUALITY = int(CFG.get("quality") or 72); MAX_KB = int(CFG.get("max_kb") or 120)
++STILL_QUALITY = int(CFG.get("still_quality") or 90); STILL_MAX_KB = int(CFG.get("still_max_kb") or 320)   # the picture while nothing moves (parked, no fix, route overview): one sharp frame
++STILL_AFTER_S = 1.2; STILL_RESEND_S = 10.0             # still = no new frame from the recorder for this long; an unchanged still is sent again this often (a display that just came back)
+ SOI = bytes.fromhex("ffd8ff"); EOI = bytes.fromhex("ffd9")
+ WF_CAPTURE = bool(CFG.get("wf_capture", True)); WF_QSCALE = int(CFG.get("wf_qscale") or 5)   # wf-recorder mjpeg: qscale 2 (best) .. 31
+ PAUSE_WHILE_STREAMING = bool(CFG.get("pause_while_streaming", True))   # the nav_background / nav_pause programs also yield while the display shows the map, not only while a route guides
+ TILE_CACHE_GB = int(CFG.get("tile_cache_gb") or 4)      # the map browser's HTTP disk cache on the SSD: Google's 3D tiles are kept as long as their cache headers allow (no bulk prefetch: their terms forbid it)
++YUV_TV = str(CFG.get("yuv") or "bt709-tv").lower() != "jpeg"   # the YCbCr the frames carry: bt709-tv = what the display's G2D converts (limited-range BT.709); jpeg = full-range BT.601
+ SEND_SCALE = float(CFG.get("send_scale") or 1.0)      # < 1: frames go out smaller (grim -s), the display scales them up to its canvas: more fps for the same decode budget
+ PORT = int(CFG.get("port") or 5833); HOST_CFG = str(CFG.get("host") or "")
+ _raw_page = str(CFG.get("page") or ("http://127.0.0.1:8130/?kiosk=map&fps=%d" % int(round(FPS))))
+@@ -176,7 +179,10 @@
+             self.grim_loop(gen)
+ 
+     def wf_loop(self, gen):
+-        args = ["wf-recorder", "-o", "HEADLESS-1", "-c", "mjpeg", "-x", "yuvj420p", "-r", str(int(round(FPS))), "-p", "qscale=%d" % WF_QSCALE,
++        # "-p qscale=N" does nothing in wf-recorder (the encoder ran on its default bitrate, ~37 KB a frame whatever the picture);
++        # qmin = qmax = N is the fixed quality display.wf_qscale always meant. 1136x720 satellite: N=7 110 KB, 5 145 KB, 3 212 KB
++        fmt = ["-x", "yuv420p", "-p", "strict=unofficial", "-F", "scale=out_color_matrix=bt709:out_range=tv"] if YUV_TV else ["-x", "yuvj420p"]
++        args = ["wf-recorder", "-o", "HEADLESS-1", "-c", "mjpeg"] + fmt + ["-r", str(int(round(FPS))), "-p", "qmin=%d" % WF_QSCALE, "-p", "qmax=%d" % WF_QSCALE,
+                 "-m", "mjpeg", "-y", "-f", "/dev/stdout"]
+         try: proc = subprocess.Popen(args, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, start_new_session=True)
+         except OSError as e: log("wf-recorder: %s (grim fallback)" % e); return False
+@@ -202,7 +208,8 @@
+                     if n % 300 == 0: log("capture: %d frames from wf-recorder in %.0f s (%.1f/s), %d published" % (n, time.time() - t0, n / max(time.time() - t0, 1), self.cap_seq))
+                 if newest is not None:
+                     data = newest
+-                    if len(data) > MAX_KB * 1024: data = jpeg(Image.open(io.BytesIO(data)).convert("RGB"))
++                    if len(data) > MAX_KB * 1024:                                   # too big: encode again, smaller - in the YCbCr it came in (no colour conversion)
++                        im = Image.open(io.BytesIO(data)); im.draft("YCbCr", im.size); im.load(); data = jpeg(im)
+                     h = hashlib.md5(data).digest()
+                     if h != last or time.time() - self.cap_t > 3.0:
+                         with self.cap_lock:
+@@ -247,6 +254,17 @@
+         if r.returncode != 0 or not r.stdout: return None
+         return Image.open(io.BytesIO(r.stdout)).convert("RGB")
+ 
++    def still(self):
++        """the output as it is now, as a sharp JPEG -> (data, changed). grim costs ~30 ms; the JPEG is only encoded again when
++        the picture differs from the last still (the 96x64 fingerprint the grim loop uses, plus the size)"""
++        im = self.grab()
++        if im is None: return None, False
++        if SEND_SCALE < 0.999: im = im.resize((int(W * SEND_SCALE) // 16 * 16, int(H * SEND_SCALE) // 16 * 16))
++        h = hashlib.md5(im.resize((96, 64)).tobytes()).digest() + bytes(str(im.size), "ascii")
++        if h == getattr(self, "_still_h", None) and getattr(self, "_still", None): return self._still, False
++        self._still = jpeg(im, STILL_QUALITY, STILL_MAX_KB); self._still_h = h
++        return self._still, True
++
+     def stop(self):
+         self.cap_run = False; self.cap_gen += 1                               # every capture thread / wf-recorder of this generation stands down
+         p = self.cap_proc
+@@ -260,12 +278,19 @@
+         self.chrome = self.labwc = None
+ 
+ 
+-def jpeg(im):
++def jpeg(im, quality=None, max_kb=None):
+     """baseline 4:2:0 (the display decodes that in software), under MAX_KB: the quality steps down when a busy frame is too big"""
+-    q = QUALITY
++    if im.mode == "RGB" and YUV_TV:                                              # a grim frame (RGB): into the display's YCbCr by hand, saved as it is
++        try:
++            import numpy as np
++            a = np.asarray(im, dtype=np.float32)
++            ycc = np.dstack([16.0 + a @ np.float32([0.1826, 0.6142, 0.0620]), 128.0 + a @ np.float32([-0.1006, -0.3386, 0.4392]), 128.0 + a @ np.float32([0.4392, -0.3989, -0.0403])])
++            im = Image.fromarray(np.clip(ycc + 0.5, 0, 255).astype(np.uint8), "YCbCr")
++        except Exception: pass
++    q = quality or QUALITY; max_kb = max_kb or MAX_KB
+     while True:
+         b = io.BytesIO(); im.save(b, "JPEG", quality=q, subsampling=2, progressive=False, optimize=False)
+-        if b.tell() <= MAX_KB * 1024 or q <= 35: return b.getvalue()
++        if b.tell() <= max_kb * 1024 or q <= 35: return b.getvalue()
+         q -= 8
+ 
+ 
+@@ -407,7 +432,7 @@
+ 
+ NAV_FOCUS = bool(CFG.get("nav_focus", True))
+ DECK = "http://127.0.0.1:8130"
+-_deck = {"t": 0.0, "moving": False, "nav": False, "window": ""}
++_deck = {"t": 0.0, "moving": False, "nav": False, "guiding": False, "window": ""}
+ def deck_state():
+     """is the car moving / a route guiding, and which tab the deck's own window shows: a snapshot kept fresh by deck_poll_thread
+     (the deck app's HTTP answers can take seconds under load, so nothing in the frame loop ever waits for them)"""
+@@ -422,6 +447,7 @@
+         st = _j.loads(urllib.request.urlopen(DECK + "/state", timeout=3).read().decode() or "{}")
+         _deck["moving"] = float(((g.get("position") or {}).get("mph")) or 0) > 3
+         _deck["nav"] = bool(n.get("active"))
++        _deck["guiding"] = bool(n.get("active")) and bool(n.get("fix")) and n.get("status") != "waiting for GPS"   # a route with a fix: the picture should be moving
+         _deck["window"] = str(((st.get("ui") or {}).get("current")) or "")
+     except Exception:
+         pass
+@@ -501,7 +527,7 @@
+ 
+ def main():
+     log("display_map starting (%dx%d, %.1f fps, q%d, <= %d KB)" % (W, H, FPS, QUALITY, MAX_KB))
+-    r = Renderer(); link = Link(); last_hash = None; last_sent = 0.0; next_ping = 0.0; backoff = 0.0; frames = 0
++    r = Renderer(); link = Link(); last_hash = None; last_sent = 0.0; next_ping = 0.0; backoff = 0.0; frames = 0; last_frame = 0.0; still_t = 0.0
+     last_change = time.time(); stats = {"n": 0, "t": 0.0, "max": 0.0, "kb": 0.0, "t0": time.time()}; prof = {"iters": 0, "empty": 0, "poll": 0.0, "grab": 0.0, "t0": time.time()}
+     def bye(*a): nav_background(False); link.close(); r.stop(); sys.exit(0)
+     threading.Thread(target=deck_poll_thread, args=(link,), daemon=True).start()
+@@ -542,10 +568,18 @@
+                     r.cap_ev.wait(timeout=0.04)
+                     data = r.grab_jpeg()
+                     if data is None: prof["empty"] += 1
++                if data is None and now - last_frame > STILL_AFTER_S and now - still_t > 3.0:
++                    # nothing new from the recorder: the picture stands still. Look at it every 3 s; send it when it changed
++                    # (sharp), and every STILL_RESEND_S anyway
++                    still_t = now
++                    sd, changed = r.still()
++                    if sd and (changed or now - last_sent > STILL_RESEND_S):
++                        if link.send(T_JPEG, sd): last_sent = now; last_hash = None
+                 if data is not None:
++                    last_frame = now
+                     h = hashlib.md5(data).digest()
+                     if h != last_hash: last_change = now
+-                    elif now - last_change > 45 and (deck_state()["moving"] or deck_state()["nav"]):
++                    elif now - last_change > 45 and (deck_state()["moving"] or deck_state()["guiding"]):
+                         # the page's WebGL has died (frozen picture while the car moves / a route guides): a fresh chromium
+                         log("page frozen for %d s while %s: restarting chromium" % (now - last_change, "moving" if deck_state()["moving"] else "guiding"))
+                         r.stop(); r.start(); time.sleep(8); last_hash = None; last_change = time.time(); continue

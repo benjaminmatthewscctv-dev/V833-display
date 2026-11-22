@@ -13,7 +13,7 @@
 #include "lvgl/lvgl.h"
 #include "camera.h"
 
-#define BIMO_VERSION      "1.4.0"
+#define BIMO_VERSION      "1.4.1"
 #define BIMO_NAME         "BIMO-DISPLAY"
 
 /* logical UI geometry (landscape) */

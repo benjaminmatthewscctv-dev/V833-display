@@ -1,0 +1,192 @@
+--- a/nav.py (deck, before)
++++ b/nav.py (deck, 2026-11-22)
+@@ -30,6 +30,7 @@
+ GEV_STYLES = ["normal", "crt", "nvg", "flir", "anime", "noir", "snow"]
+ GEV_MAPS = ["osm", "esri-imagery", "bing-aerial", "bing-labels", "photoreal"]
+ SETTINGS_FILE = os.path.expanduser("~/.config/cyberdeck/gev.json")
++LAST_FIX_FILE = os.path.expanduser("~/.config/cyberdeck/last_fix.json")   # where the deck last had a GPS fix: {lat, lon, heading, t}
+ 
+ 
+ def _has_google_maps_key():
+@@ -132,6 +133,7 @@
+         except Exception as e: self.ok = False; self.error = str(e)[:60]
+         return self.ok
+ 
++    NEAR_OK_KM = 60.0            # a first match nearer than this is taken as it is; farther, the position-aware lookup is asked too (seen: "Publix" -> one 470 km away)
+     MAX_GEO_KM = 1500.0          # a match farther than this from the deck is not the place a driver meant (seen: "Best Buy" -> Sfax, Tunisia)
+ 
+     def geocode(self, text, near=None):
+@@ -156,6 +158,7 @@
+             if nlat is not None and km(best["lat"], best["lon"]) > self.MAX_GEO_KM:
+                 raise RuntimeError("the nearest match for %s is %.0f km away (%s) - try a more specific name or address" % (text[:40], km(best["lat"], best["lon"]), best["label"][:50]))
+             return best
++        far = None                                                               # a match that is not close: kept while Photon is asked for a nearer one
+         for attempt in range(2):
+             try:
+                 d = self._get("/api/geocode?" + urllib.parse.urlencode({"q": q}))
+@@ -164,7 +167,10 @@
+                     loc = ((r.get("geometry") or {}).get("location")) or {}
+                     if isinstance(loc.get("lat"), (int, float)) and isinstance(loc.get("lng"), (int, float)):
+                         cands.append({"lat": float(loc["lat"]), "lon": float(loc["lng"]), "label": str(r.get("formatted_address") or r.get("name") or text)[:120]})
+-                if cands: return pick(cands)
++                if cands:
++                    best = pick(cands)
++                    if nlat is None or km(best["lat"], best["lon"]) <= self.NEAR_OK_KM: return best
++                    far = best; break
+                 if d.get("status") in ("OK", "ZERO_RESULTS"): return None          # answered: the place is simply unknown
+             except RuntimeError: raise
+             except Exception as e: errs.append(str(e)[:40])
+@@ -181,9 +187,12 @@
+                 if len(co) >= 2 and all(isinstance(x, (int, float)) for x in co[:2]):
+                     parts = [pr.get(k) for k in ("name", "housenumber", "street", "city", "state", "postcode") if pr.get(k)]
+                     cands.append({"lat": float(co[1]), "lon": float(co[0]), "label": (", ".join(str(x) for x in parts) or text)[:120]})
+-            return pick(cands)
+-        except RuntimeError: raise
++            return pick(cands + [far])
++        except RuntimeError:
++            if far: return far
++            raise
+         except Exception as e:
++            if far: return far
+             errs.append("photon: " + str(e)[:40])
+             raise RuntimeError("place lookup unreachable - the deck has no internet right now? (%s)" % "; ".join(errs))
+ 
+@@ -255,8 +264,34 @@
+             self.settings["map"] = "esri-imagery"
+         self.units = str(self.settings.get("units") or self.units); self.roadwatch = str(g.get("roadwatch_url") or "http://127.0.0.1:8096").rstrip("/")
+         self._cams = []; self._cams_at = 0; self._cams_pos = None
++        # the last place a receiver put the deck (owner 2026-11-22): the map's pin stays there without a fix, a place lookup
++        # looks near it, and a destination typed before the GPS locks gets a route from it (shown whole until the first fix)
++        self._known = None; self._known_saved = 0.0; self._plan_try_t = 0.0
++        try:
++            k = json.load(open(LAST_FIX_FILE))
++            if abs(float(k["lat"])) <= 90 and abs(float(k["lon"])) <= 180 and (abs(float(k["lat"])) > 0.01 or abs(float(k["lon"])) > 0.01):
++                self._known = {"lat": float(k["lat"]), "lon": float(k["lon"]), "heading": k.get("heading"), "t": float(k.get("t") or 0)}
++        except (OSError, ValueError, KeyError, TypeError): pass
+         self._sync_voice_state()
+ 
++    def _remember(self, out, now):
++        """keep the newest fix as the last known position; on disk at most every 20 s while moving, every 5 min while parked"""
++        k = self._known
++        moved = k is None or haversine_m(k["lat"], k["lon"], out["lat"], out["lon"]) > 25
++        self._known = {"lat": out["lat"], "lon": out["lon"], "heading": out.get("heading"), "t": now}
++        if now - self._known_saved > (20 if moved else 300):
++            self._known_saved = now
++            try:
++                tmp = LAST_FIX_FILE + ".tmp"
++                with open(tmp, "w") as f: json.dump(self._known, f)
++                os.replace(tmp, LAST_FIX_FILE)
++            except OSError: pass
++
++    def last_known(self):
++        """{lat, lon, heading, t} of the last fix this deck ever had (this run or an earlier one), or None"""
++        k = self._known
++        return dict(k) if k else None
++
+     def _sync_voice_state(self):
+         s = self.settings
+         vol = max(0, min(100, int(s.get("voice_volume", 85))))
+@@ -535,6 +570,7 @@
+             out = {"lat": lat, "lon": lon, "mph": sp, "course": float(hd) if hd is not None else None, "heading": float(hd) if hd is not None else None,
+                    "heading_held": held, "acc_m": g.get("acc_m"), "source": g.get("source") or self.state.get("gps.source") or "gps"}
+             self._last_pos = (out, now)
++            self._remember(out, now)
+             return out
+         except (TypeError, ValueError): return None
+ 
+@@ -567,6 +603,10 @@
+             except (TypeError, ValueError): pass
+         rt = (self.route or {}).get("t") if self.dest else None
+         out["route_t"] = rt                                                 # changes whenever the route is (re)planned -> fetch /gev/route
++        out["route_provisional"] = bool(self.dest and (self.route or {}).get("provisional"))   # planned from the last known position: the globe shows it whole until the first fix
++        if not p:
++            k = self.last_known()
++            if k: out["last"] = {"lat": k["lat"], "lon": k["lon"], "heading": k.get("heading"), "age_s": round(now - k["t"]) if k.get("t") else None}
+         ft = self._fix_epoch(g) if p else None                              # when the GPS took the fix (its own UTC), not when it reached us
+         if ft and out.get("t") and abs(float(out["t"]) - ft) < 5:
+             out["fix_t"] = ft; out["fix_lag_s"] = round(float(out["t"]) - ft, 3)
+@@ -579,7 +619,8 @@
+         """the route being navigated, for the globe's progress-bar line: [[lat, lon], ...] along the road, and its plan time"""
+         with self.lock: dest, r = self.dest, self.route
+         if not dest or not r: return {"ok": True, "route_t": None, "points": []}
+-        return {"ok": True, "route_t": r.get("t"), "dest": dest.get("label"), "points": [[round(a, 6), round(b, 6)] for a, b in r["geo"]]}
++        return {"ok": True, "route_t": r.get("t"), "dest": dest.get("label"), "dest_lat": dest.get("lat"), "dest_lon": dest.get("lon"), "provisional": bool(r.get("provisional")),
++                "points": [[round(a, 6), round(b, 6)] for a, b in r["geo"]]}
+ 
+     @staticmethod
+     def _fix_epoch(g):
+@@ -596,9 +637,10 @@
+     def go(self, dest, label=None):
+         """dest: 'text' or {lat, lon[, label]}; returns a spoken-style sentence"""
+         pos = self.position()
++        known = None if pos else self.last_known()                             # no fix: the last place the deck had one stands in for it
+         if isinstance(dest, str):
+             if not self.gev.alive(): return "The map is not running on the deck, so I can't look that up."
+-            try: d = self.gev.geocode(dest, near=pos)                          # nearest match to the deck, never one on another continent
++            try: d = self.gev.geocode(dest, near=pos or known)                 # nearest match to the deck, never one on another continent (without a fix: nearest to where it last was)
+             except Exception as e: return "The place lookup failed (%s)." % str(e)[:110]
+             if not d: return "I couldn't find %s on the map." % dest
+         else:
+@@ -606,7 +648,12 @@
+         with self.lock:
+             self.dest = d; self.route = None; self.spoken = {}; self.off_since = None
+             self.state.update("nav", {"active": True, "status": "routing", "dest": d["label"], "dest_lat": d["lat"], "dest_lon": d["lon"]})
+-        if not pos: return "Heading for %s. I'll start the directions as soon as the deck has a GPS fix." % d["label"]
++        if not pos:
++            if known and not self._plan(known, provisional=True):
++                r = self.route
++                return "Heading for %s: %s from where the deck last had a fix, about %d minutes. The directions start when the GPS locks." % (d["label"], fmt_dist(r["distanceM"], self.units), max(1, round(r["durationS"] / 60)))
++            self.state.update("nav", {"status": "waiting for GPS", "error": ""})
++            return "Heading for %s. I'll start the directions as soon as the deck has a GPS fix." % d["label"]
+         err = self._plan(pos)
+         if err:                                                                  # no route = not navigating: never leave the deck "active" with nothing to follow
+             with self.lock: self.dest = None; self.route = None
+@@ -630,9 +677,11 @@
+         return out
+ 
+     # ---- routing
+-    def _plan(self, pos):
++    def _plan(self, pos, provisional=False):
++        """provisional: `pos` is the last known position, not a fix - a route to show (and an idea of the distance) until the GPS locks"""
+         dest = self.dest                                                    # STOP can clear self.dest while the route is being fetched
+         if not dest: return "stopped"
++        self._plan_try_t = time.time()
+         try:
+             r = self.gev.route([(pos["lat"], pos["lon"]), (dest["lat"], dest["lon"])], self.profile)
+         except Exception as e:
+@@ -646,9 +695,16 @@
+             s["along"] = self._along(geo, cum, float(s["lat"]), float(s["lon"]))[0]
+         with self.lock:
+             if self.dest is not dest: return "stopped"                    # stopped (or a new destination) while routing: drop this route
+-            self.route = {"geo": geo, "cum": cum, "steps": steps, "distanceM": float(r.get("distanceM") or cum[-1]), "durationS": float(r.get("durationS") or 0), "t": time.time(), "origin": (pos["lat"], pos["lon"])}
++            self.route = {"geo": geo, "cum": cum, "steps": steps, "distanceM": float(r.get("distanceM") or cum[-1]), "durationS": float(r.get("durationS") or 0), "t": time.time(), "origin": (pos["lat"], pos["lon"]),
++                          "provisional": bool(provisional)}
+             self.spoken = {}; self.off_since = None; self.last_route_t = time.time(); self._view_seq += 1
+-        self.state.update("nav", {"status": "guiding", "error": "", "distance_m": self.route["distanceM"], "duration_s": self.route["durationS"], "steps": len(steps), "route_t": self.route["t"]})
++            route = self.route
++        n = {"status": "guiding", "error": "", "distance_m": route["distanceM"], "duration_s": route["durationS"], "steps": len(steps), "route_t": route["t"]}
++        if provisional:                                                     # nothing is guided yet: the whole trip, as planned from the last known position
++            n.update({"status": "waiting for GPS", "step_text": "Route from the last known position", "step_dist": "",
++                      "remaining": fmt_dist(route["distanceM"], self.units), "remaining_m": round(route["distanceM"]),
++                      "eta": ("%d min" % max(1, round(route["durationS"] / 60))) if route["durationS"] > 0 else "--"})   # not under way: the drive time, not a clock time
++        self.state.update("nav", n)
+         return None
+ 
+     @staticmethod
+@@ -691,7 +747,15 @@
+                 self.trail.append((pos["lat"], pos["lon"])); self.trail = self.trail[-400:]
+         with self.lock: dest, r = self.dest, self.route
+         if not dest: return
+-        if not pos: self.state.set("nav.status", "waiting for GPS"); return
++        if not pos:
++            self.state.set("nav.status", "waiting for GPS")
++            if not r and time.time() - self._plan_try_t > 20:                 # a destination set before the deck ever had a fix this run
++                known = self.last_known()
++                if known and self._plan(known, provisional=True): self.state.update("nav", {"status": "waiting for GPS", "error": ""})
++            return
++        if r and r.get("provisional"):                                       # the GPS locked: plan the real route from here (the provisional one stays until it succeeds)
++            if time.time() - self._plan_try_t > 4: self._plan(pos)
++            return
+         if not r:
+             if time.time() - self.last_route_t > 5: self._plan(pos)
+             return

@@ -199,7 +199,8 @@ static void drive_refresh(void)
     if (lim > 0) { ui_textf(nv_limit, "LIMIT %d", lim); ui_text_color(nv_limit, (mph > lim + 5) ? C_ALERT : C_FG2); } else ui_text(nv_limit, "");
     ui_text_color(nv_speed, (lim > 0 && mph > lim + 5) ? C_ALERT : C_FG);
     if (nv.active) {
-        ui_text(nv_head, nv.dist[0] ? nv.dist : "On route"); ui_text_color(nv_head, C_ACCENT);
+        int nofix = !strncmp(nv.status, "waiting for GPS", 15);          /* a route planned from the last known position: nothing is guided yet */
+        ui_text(nv_head, nofix ? "Waiting for GPS" : nv.dist[0] ? nv.dist : "On route"); ui_text_color(nv_head, nofix ? C_FG2 : C_ACCENT);
         ui_text(nv_line1, nv.step[0] && strcmp(nv.step, "--") ? nv.step : "waiting for a fix");
         ui_textf(nv_line2, "ETA %s  ·  %s  ·  to %s", nv.eta, nv.remaining, nv.dest);    /* the name is what gets cut short beside STOP ROUTE */
     } else {

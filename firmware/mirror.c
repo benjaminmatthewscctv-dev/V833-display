@@ -30,6 +30,7 @@ typedef struct src {
     uint32_t bytes_win, frames_win; uint32_t win_ms;
     pthread_mutex_t tx_mx;
     int used;
+    uint8_t *held; size_t held_n, held_cap;   /* the newest JPEG frame that came in while this source was not on screen (see show_held) */
     int h264_need_key, h264_nopic, hello_w, hello_h;   /* h264_nopic: decodes in a row that gave no picture */        /* H.264 source: frames are skipped until a key frame (asked for with a "keyframe" message) */
     uint32_t h264_ask_ms, h264_pic_ms;
 } src_t;
@@ -150,6 +151,8 @@ static void blit_fit(uint32_t *dst, int *x0, int *y0, int *iw, int *ih)
     *iw = ox < 0 ? OW : dw; *ih = oy < 0 ? OH : dh;
 }
 
+#define HELD_MAX (512u * 1024u)
+static pthread_mutex_t dec_mx = PTHREAD_MUTEX_INITIALIZER;   /* one JPEG decode at a time: a source's thread, or the UI thread showing a kept frame */
 static int decode_frame(src_t *s, const uint8_t *jpg, size_t n)
 {
     static uint8_t *pool; if (!pool) pool = malloc(POOL_SZ);
@@ -238,10 +241,11 @@ static void on_h264(src_t *s, const uint8_t *p, size_t n)
     }
     if (flags & 2) s->h264_need_key = 0;
     uint32_t t0 = tick_ms();
+    pthread_mutex_lock(&dec_mx);                 /* the UI thread may be decoding a kept JPEG frame into an output buffer (show_held) */
     pthread_mutex_lock(&omx); int hcur = o_cur, hui = o_ui; pthread_mutex_unlock(&omx);
     int hw = 0; while (hw == hcur || hw == hui) hw++;
     int x0, y0, iw, ih, sw, sh;
-    if (!obuf_iommu[hw]) return;
+    if (!obuf_iommu[hw]) { pthread_mutex_unlock(&dec_mx); return; }
     vdec_set_h264_size(s->hello_w, s->hello_h);
     if (vdec_decode_h264_to(flags, p + 1, n - 1, obuf[hw], obuf_iommu[hw], OW, OH, fill_for(s->pub.src_w, s->pub.src_h), &x0, &y0, &iw, &ih, &sw, &sh) == 0) {
         if (s->pub.src_w != sw || s->pub.src_h != sh) blog("mirror: %s H.264 %dx%d -> canvas %dx%d", s->pub.name, sw, sh, OW, OH);
@@ -260,6 +264,7 @@ static void on_h264(src_t *s, const uint8_t *p, size_t n)
          * decoder lost its place): ask for config + key frame again and skip ahead to it */
         s->h264_ask_ms = tick_ms(); s->h264_need_key = 1; src_tx(s, 9, "{\"t\":\"keyframe\"}");
     }
+    pthread_mutex_unlock(&dec_mx);
 }
 
 static void on_frame(src_t *s, const uint8_t *jpg, size_t n)
@@ -273,7 +278,27 @@ static void on_frame(src_t *s, const uint8_t *jpg, size_t n)
         s->frames_win = 0; s->bytes_win = 0; s->win_ms = s->pub.last_ms;
     }
     if (active_id < 0 && strcmp(s->pub.role, "map")) { active_id = s->pub.id; list_gen++; }
-    if (enabled && active_id == s->pub.id) decode_frame(s, jpg, n);
+    pthread_mutex_lock(&dec_mx);
+    if (enabled && active_id == s->pub.id) { s->held_n = 0; decode_frame(s, jpg, n); }
+    else if (n <= HELD_MAX) {
+        /* not on screen: nothing is decoded (the idle display stays idle), but the frame is kept. A still map sends one frame
+         * and then nothing for seconds, so a MAP view opened later showed the picture it had decoded the time before. */
+        if (n > s->held_cap) { uint8_t *nb = realloc(s->held, n + n / 4); if (nb) { s->held = nb; s->held_cap = n + n / 4; } }
+        if (n <= s->held_cap) { memcpy(s->held, jpg, n); s->held_n = n; }
+    }
+    pthread_mutex_unlock(&dec_mx);
+}
+
+/* a source comes on screen: its kept frame is decoded at once (called from the UI thread; ~15 ms on the video engine) */
+static void show_held(void)
+{
+    if (!enabled) return;
+    pthread_mutex_lock(&dec_mx);
+    for (int i = 0; i < MAX_SRC; i++) {
+        src_t *s = &srcs[i];
+        if (s->used && s->pub.id == active_id && s->held_n) { size_t n = s->held_n; s->held_n = 0; decode_frame(s, s->held, n); }
+    }
+    pthread_mutex_unlock(&dec_mx);
 }
 
 static void on_hello(src_t *s, const char *json, size_t n)
@@ -408,6 +433,7 @@ static void *src_thread(void *arg)
     blog("mirror: %s disconnected (%u frames)", s->pub.name, s->pub.frames);
     close(s->fd); s->fd = -1;
     free(s->rx); s->rx = NULL; s->rxlen = s->rxcap = 0;
+    pthread_mutex_lock(&dec_mx); free(s->held); s->held = NULL; s->held_n = s->held_cap = 0; pthread_mutex_unlock(&dec_mx);
     pthread_mutex_lock(&mx);
     int was_active = (active_id == s->pub.id);
     s->used = 0;
@@ -484,11 +510,14 @@ void mirror_set_output(int w, int h)
 void mirror_announce_output(void)
 {
     src_t *s = active_src(); if (!s || !s->pub.framed) return;
+    /* the deck's map renderer follows the MAP view's canvas only. Switching MAP -> MIRROR set the mirror canvas while the map was
+     * still the active source: its page was re-moded to 1424x544 and back (two reloads, and a frame of the wrong shape) */
+    if (!strcmp(s->pub.role, "map")) { extern void view_gps_canvas(int *w, int *h); int cw, ch; view_gps_canvas(&cw, &ch); if (cw != OW || ch != OH) return; }
     char ack[160];
     snprintf(ack, sizeof ack, "{\"t\":\"ack\",\"w\":%d,\"h\":%d,\"name\":\"%s\",\"ver\":\"%s\"}", OW, OH, g_cfg.hostname, BIMO_VERSION);
     src_tx(s, 6, ack);
 }
-void mirror_set_enabled(int on) { enabled = on; }
+void mirror_set_enabled(int on) { enabled = on; if (on) show_held(); }
 void mirror_set_fill(int fill) { fill_mode = fill; }
 int mirror_sources(mirror_src_t *out, int max)
 {
@@ -520,7 +549,7 @@ int mirror_map_source(void)
     pthread_mutex_unlock(&mx);
     return id;
 }
-void mirror_set_active(int id) { active_id = id; list_gen++; mirror_announce_output(); }
+void mirror_set_active(int id) { active_id = id; list_gen++; mirror_announce_output(); show_held(); }
 uint32_t mirror_gen(void) { return list_gen; }
 uint32_t *mirror_frame(uint32_t *seq, int *x0, int *y0, int *iw, int *ih)
 {

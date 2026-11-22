@@ -1,0 +1,219 @@
+--- a/follow.js (deck, before)
++++ b/follow.js (deck, 2026-11-22)
+@@ -69,8 +69,14 @@
+   if (Number.isFinite(fpsCap) && fpsCap > 0) viewer.targetFrameRate = fpsCap;
+   // ?rs=0.7 renders at that fraction of the canvas and lets the browser scale it up: on the Pi 5 the globe is fill-rate bound,
+   // 0.7 took the display's copy from 7.6 to 14.3 fps (2026-10-24; 0.6 gave 15.1, 0.8 11.7)
++  // Owner 2026-11-22 ("the map looks fuzzy when it pulls up"): that scale is only needed while the picture is moving. Standing
++  // still the scene renders once and goes idle, so it is drawn at ?rs_still= (default 1 = every pixel) and drops back to ?rs=
++  // as soon as the deck moves (sharpTick below).
+   const renderScale = Number(new URLSearchParams(location.search).get('rs'));
+-  if (Number.isFinite(renderScale) && renderScale >= 0.4 && renderScale <= 1) { viewer.useBrowserRecommendedResolution = true; viewer.resolutionScale = renderScale; }
++  const rsMove = Number.isFinite(renderScale) && renderScale >= 0.4 && renderScale <= 1 ? renderScale : null;
++  const rsStillQ = Number(new URLSearchParams(location.search).get('rs_still'));
++  const rsStill = rsMove == null ? null : Math.max(rsMove, Number.isFinite(rsStillQ) && rsStillQ >= 0.4 && rsStillQ <= 1 ? rsStillQ : 1);
++  if (rsMove != null) { viewer.useBrowserRecommendedResolution = true; viewer.resolutionScale = rsStill; }
+   // The tile cache: upstream keeps 1.5 GB + 1 GB overflow of 3D tiles, which on the 8 GB Pi (two globes, the LLM, the cameras)
+   // filled swap and pinned ~2 GB of GPU memory. ?cache_mb=N (default 256) caps it; tiles still come back from the disk cache.
+   const cacheMb = Number(new URLSearchParams(location.search).get('cache_mb')) || 256;
+@@ -83,7 +89,8 @@
+   // fix = the latest real fix {lat, lon, tMs (when the GPS took it, epoch ms), mph, course}; disp = what is drawn
+   const state = { heading: 0, mph: 0, smMph: 0, mode: 'chase', fix: false, active: false, lastT: 0, lastFixMs: 0, pitchTop: -89,
+                   lastLat: NaN, lastLon: NaN, fixData: null, disp: null, errLat: 0, errLon: 0, lagS: null,
+-                  ground: null, groundTarget: null, groundSrc: '', groundAt: 0, altMsl: null, lastStepFrame: -1 };
++                  ground: null, groundTarget: null, groundSrc: '', groundAt: 0, altMsl: null, lastStepFrame: -1,
++                  live: null, overview: false, provisional: false, ovKey: '', parkKey: '' };
+   const drawn = new Cesium.Cartesian3();
+   const marker = viewer.entities.add({
+     id: 'cyberdeck-vehicle',
+@@ -98,6 +105,17 @@
+     show: false,
+   });
+ 
++  // The pin never disappears (owner 2026-11-22): without a fix it stays where the deck last had one - the last fix of this
++  // run, or the place the deck remembered from an earlier run (/deck/pos "last") - drawn grey and labelled as such.
++  const PIN_LIVE = Cesium.Color.CYAN, PIN_LAST = Cesium.Color.fromCssColorString('#b8c2cc');
++  function pinStyle(live) {
++    if (state.live === live) return;
++    state.live = live;
++    marker.point.color = live ? PIN_LIVE : PIN_LAST;
++    marker.label.text = live ? 'cyberdeck' : 'last known position';
++    scene.requestRender();
++  }
++
+   // Helper: interpolate lat/lon along the route polyline at distance `alongM`
+   function pointAtAlong(alongM, startIdx) {
+     const p = route.pts, cum = route.cum;
+@@ -121,7 +139,17 @@
+       if (!r.ok) throw new Error(String(r.status));
+       const p = await r.json();
+       state.mode = p.camera || 'chase'; state.active = !!p.nav_active; state.fix = !!p.fix;
++      state.provisional = !!p.route_provisional;
+       syncRoute(p.nav_active ? (p.route_t ?? null) : null);
++      if (!p.fix) {
++        state.mph = 0;                                                    // nothing is carried forward without a fix: the pin settles on the last one
++        const k = p.last;
++        if (k && Number.isFinite(k.lat) && Number.isFinite(k.lon) && !state.fixData && !state.disp) {
++          state.disp = { lat: k.lat, lon: k.lon }; state.errLat = 0; state.errLon = 0;
++          if (Number.isFinite(k.heading)) state.heading = k.heading;
++        }
++        if (state.disp) { pinStyle(false); if (!marker.show) { marker.show = true; scene.requestRender(); } }
++      }
+       if (p.corridor && typeof p.corridor === 'object') corr.set = p.corridor;
+       // update whenever coordinates or fix timestamp change
+       const posMoved = Number.isFinite(p.lat) && Number.isFinite(p.lon) && (p.lat !== state.lastLat || p.lon !== state.lastLon);
+@@ -168,7 +196,7 @@
+             }
+           }
+         }
+-        marker.show = true;
++        marker.show = true; pinStyle(true);
+       }
+     } catch {
+       /* the deck app is away; keep the last fix */
+@@ -300,13 +328,13 @@
+     let a = i, b = i; while (a > 0 && along - route.cum[a] < ROUTE_BEHIND_M) a--; while (b < p.length - 1 && route.cum[b] - along < ROUTE_AHEAD_M) b++;
+     if (b - a < 1) return;
+     const positions = Cesium.Cartesian3.fromDegreesArray(p.slice(a, b + 1).flatMap((q) => [q[1], q[0]]));
+-    if (!route.entity) route.entity = viewer.entities.add({ id: 'cyberdeck-route', polyline: { positions, width: 8, material: new ProgressMat(), clampToGround: true, classificationType: Cesium.ClassificationType.BOTH } });
++    if (!route.entity) route.entity = viewer.entities.add({ id: 'cyberdeck-route', show: !state.overview, polyline: { positions, width: 8, material: new ProgressMat(), clampToGround: true, classificationType: Cesium.ClassificationType.BOTH } });
+     else route.entity.polyline.positions = positions;
+     route.win = [route.cum[a], route.cum[b]];
+   }
+   async function syncRoute(routeT) {
+     if (routeT === route.t || route.fetching) return;
+-    if (!routeT) { route.t = null; route.pts = null; route.win = null; if (route.entity) { viewer.entities.remove(route.entity); route.entity = null; } return; }
++    if (!routeT) { route.t = null; route.pts = null; route.win = null; route.dest = null; if (route.entity) { viewer.entities.remove(route.entity); route.entity = null; } return; }
+     route.fetching = true;
+     try {
+       const r = await (await fetch('/deck/route', { cache: 'no-store' })).json();
+@@ -314,13 +342,70 @@
+       if (p.length >= 2) {
+         const cum = new Float64Array(p.length);
+         for (let i = 1; i < p.length; i++) cum[i] = cum[i - 1] + Math.hypot((p[i][1] - p[i - 1][1]) * kx(p[i][0]), (p[i][0] - p[i - 1][0]) * M_PER_DEG);
+-        Object.assign(route, { t: r.route_t ?? routeT, pts: p, cum, hint: 0, lastAlong: -1e9 });
++        const last = p[p.length - 1];
++        Object.assign(route, { t: r.route_t ?? routeT, pts: p, cum, hint: 0, lastAlong: -1e9,
++                               dest: { lat: Number.isFinite(r.dest_lat) ? r.dest_lat : last[0], lon: Number.isFinite(r.dest_lon) ? r.dest_lon : last[1], label: String(r.dest || 'destination') } });
+         recut();
+       }
+     } catch { /* try again on the next poll */ } finally { route.fetching = false; }
+   }
+   globalThis.__deckRoute = route;
+ 
++  // ---- the whole route before the GPS locks (owner 2026-11-22): a destination entered without a fix is routed from the last
++  // known position (nav.py marks that route provisional). Until the first fix the map shows ALL of it - north up, from straight
++  // above, the grey pin at one end and the destination at the other - then the fix arrives, the deck plans the real route and
++  // the chase view takes over. The destination keeps its marker for the whole trip.
++  const OV_MAX_PTS = 400, OV_PAD = 0.16;
++  const ov = { line: null, dest: null, destFor: '', cam: null };
++  function destMark() {
++    const d = state.active ? route.dest : null, key = d ? d.lat + ',' + d.lon + ',' + d.label : '';
++    if (key === ov.destFor) return;
++    ov.destFor = key;
++    if (ov.dest) { viewer.entities.remove(ov.dest); ov.dest = null; }
++    if (d) ov.dest = viewer.entities.add({ id: 'cyberdeck-destination', position: Cesium.Cartesian3.fromDegrees(d.lon, d.lat, 0),
++      point: { pixelSize: 15, color: Cesium.Color.fromCssColorString('#ff3b30'), outlineColor: Cesium.Color.WHITE, outlineWidth: 3,
++               heightReference: Cesium.HeightReference.CLAMP_TO_GROUND, disableDepthTestDistance: Number.POSITIVE_INFINITY } });
++    scene.requestRender();
++  }
++  function overviewTick() {
++    destMark();
++    const p = route.pts;
++    const want = state.active && state.provisional && !state.fix && !!p && p.length >= 2 && (state.mode === 'chase' || state.mode === 'top');
++    if (!want) {
++      if (state.overview) {
++        state.overview = false; state.ovKey = ''; state.viewMode = null; state._camKey = null; state.parkKey = ''; ov.cam = null;
++        if (ov.line) { viewer.entities.remove(ov.line); ov.line = null; }
++        if (route.entity) route.entity.show = true;
++        scene.requestRender();
++      }
++      return;
++    }
++    const key = String(route.t) + '|' + (state.disp ? state.disp.lat.toFixed(4) + ',' + state.disp.lon.toFixed(4) : '');
++    const yanked = !!ov.cam && Cesium.Cartesian3.distance(viewer.camera.positionWC, ov.cam) > 25;   // a posted view / flight took the camera: frame the route again
++    if (state.overview && key === state.ovKey && !yanked) return;
++    state.overview = true; state.ovKey = key;
++    try { corridorTick(); } catch { /* the far plane is put back on its own tick */ }
++    const step = Math.max(1, Math.ceil(p.length / OV_MAX_PTS)), flat = [];
++    let w = Infinity, e = -Infinity, sth = Infinity, n = -Infinity;
++    const take = (lat, lon) => { w = Math.min(w, lon); e = Math.max(e, lon); sth = Math.min(sth, lat); n = Math.max(n, lat); };
++    for (let i = 0; i < p.length; i += step) { flat.push(p[i][1], p[i][0]); take(p[i][0], p[i][1]); }
++    const lastPt = p[p.length - 1]; flat.push(lastPt[1], lastPt[0]); take(lastPt[0], lastPt[1]);
++    if (state.disp) take(state.disp.lat, state.disp.lon);
++    if (route.dest) take(route.dest.lat, route.dest.lon);
++    const positions = Cesium.Cartesian3.fromDegreesArray(flat);
++    if (!ov.line) ov.line = viewer.entities.add({ id: 'cyberdeck-route-overview', polyline: { positions, width: 7, material: AHEAD, clampToGround: true, classificationType: Cesium.ClassificationType.BOTH } });
++    else ov.line.polyline.positions = positions;
++    if (route.entity) route.entity.show = false;
++    // room around the route: a share of its size, never less than ~600 m, and extra below for the labels
++    const padLat = Math.max((n - sth) * OV_PAD, 0.006), padLon = Math.max((e - w) * OV_PAD, 0.006 / Math.max(0.2, Math.cos(Cesium.Math.toRadians((n + sth) / 2))));
++    viewer.camera.cancelFlight();
++    viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
++    viewer.camera.setView({ destination: Cesium.Rectangle.fromDegrees(Math.max(-180, w - padLon), Math.max(-89, sth - padLat), Math.min(180, e + padLon), Math.min(89, n + padLat * 1.3)) });
++    ov.cam = Cesium.Cartesian3.clone(viewer.camera.positionWC, ov.cam || undefined);
++    scene.requestRender();
++  }
++  setInterval(() => { try { overviewTick(); } catch (err) { console.warn('[cyberdeck] overview:', err); } }, 400);
++
+   // ---- corridor mode (owner 2026-10-23): "render only the segment of the globe we are driving". With a route guiding, the
+   // photoreal 3D tiles are clipped to a corridor box around the deck along the road ahead (nothing outside it is loaded or
+   // drawn), the camera stops at far_m with fog closing the distance, and tile detail falls away from the centre of the view
+@@ -383,7 +468,7 @@
+   }
+   function corridorWanted() {
+     const mode = String((corr.set && corr.set.corridor) || 'auto');
+-    if (mode === 'off') return false;
++    if (mode === 'off' || state.overview) return false;                  // the whole-route overview looks from far above: no far plane, no fog
+     return mode === 'on' || (state.active && !!route.pts && route.pts.length >= 2);
+   }
+   // the direction of the road ahead: from the deck's place on the route to the point CORR_LOOK_M further along; the GPS
+@@ -560,8 +645,27 @@
+     stepFollow();
+     const t = performance.now(), dt = Math.min(0.15, 1 / Math.max(5, corr.fps || 10));
+     const mode = state.mode;
+-    if (!state.fix || !state.disp || (mode !== 'chase' && mode !== 'top')) return;
+-    if (t - state.lastFixMs > 30000) return;                             // no fix for 30 s: let go of the camera
++    if (state.overview) return;                                          // the whole-route overview owns the camera until the GPS locks
++    if (!state.disp || (mode !== 'chase' && mode !== 'top')) return;
++    if (!state.fix || t - state.lastFixMs > 30000) {
++      // no fix: put the view over the pin once (north up, from above, wide enough to recognise the area), then let go of the
++      // camera - it is still free to be moved on the deck's own screen, and the scene goes idle
++      if (state.fix && state.lastFixMs) return;                          // a fix that only stopped updating: leave the view where it is
++      if (!state.fix && state.lastFixMs && t - state.lastFixMs < 30000) return;   // just lost: hold the last view for 30 s (tunnel, bridge)
++      // chase / top mean "the camera stays with the deck": a view posted by the deck window (its saved camera, at "settings
++      // applied") or a flight is undone - the view goes back over the pin. In 'free' mode the camera is never touched.
++      const pk = state.disp.lat.toFixed(5) + ',' + state.disp.lon.toFixed(5) + ',' + Math.round(state.ground ?? 0);
++      const moved = !state.parkCam || Cesium.Cartesian3.distance(viewer.camera.positionWC, state.parkCam) > 25;
++      if (pk === state.parkKey && !moved) return;
++      state.parkKey = pk; state.viewMode = null; state._camKey = null;
++      viewer.camera.cancelFlight();
++      hpr.heading = 0; hpr.pitch = Cesium.Math.toRadians(-60); hpr.range = 650;
++      viewer.camera.lookAt(Cesium.Cartesian3.fromDegrees(state.disp.lon, state.disp.lat, (state.ground ?? 0) + ABOVE_GROUND_M, undefined, lookTarget), hpr);
++      viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
++      state.parkCam = Cesium.Cartesian3.clone(viewer.camera.positionWC, state.parkCam);
++      return;
++    }
++    state.parkKey = '';
+     viewer.camera.cancelFlight();
+     // range grows with smoothed speed so the road ahead stays in view; the chase sits behind and above, "top" looks straight down.
+     // Both the range and the heading ease toward their targets (exponential, frame-rate independent) instead of snapping.
+@@ -592,6 +696,18 @@
+     viewer.camera.lookAt(Cesium.Cartesian3.fromDegrees(lookLon, lookLat, (state.ground ?? 0) + ABOVE_GROUND_M, undefined, lookTarget), hpr);
+   }
+   scene.preRender.addEventListener(frame);
++  // the render scale follows the motion: ?rs= while the deck moves, full resolution once it has stood still for 1.5 s (and
++  // whenever there is no fix, or the overview is up). One extra render at the new size; then the scene is idle again.
++  let stillSince = performance.now(), rsNow = rsStill;
++  function sharpTick() {
++    if (rsMove == null) return;
++    const moving = state.fix && !state.overview && (Number(state.smMph) || 0) > 2.5;
++    const now = performance.now();
++    if (moving) stillSince = now;
++    const want = moving ? rsMove : (now - stillSince > 1500 ? rsStill : rsNow);
++    if (want !== rsNow) { rsNow = want; viewer.resolutionScale = want; scene.requestRender(); }
++  }
++  setInterval(sharpTick, 250);
+   // a view posted by the deck (layers, pins) must not leave the camera locked to the marker's frame
+   globalThis.__deckFollow = { state, estimate, stop() { scene.preRender.removeEventListener(frame); viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY); } };
+   console.info('[cyberdeck] follow ready (dead reckoning from the GPS fix time)');

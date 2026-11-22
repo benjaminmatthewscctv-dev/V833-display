@@ -1,0 +1,180 @@
+--- a/deckmap.html (deck, before)
++++ b/deckmap.html (deck, 2026-11-22)
+@@ -15,6 +15,9 @@
+   html, body, #m { margin: 0; height: 100%; width: 100%; background: #000; overflow: hidden; }
+   .deck { width: 14px; height: 14px; border-radius: 50%; background: #00e5ff; border: 2px solid #000; box-shadow: 0 0 6px #000; }
+   .deck-label { position: absolute; left: 50%; transform: translate(-50%, -26px); color: #fff; font: 13px sans-serif; text-shadow: 0 0 3px #000, 0 0 3px #000; white-space: nowrap; }
++  .deck.last { background: #b8c2cc; }                       /* no fix: the pin stays at the last known position, grey */
++  .dest { width: 16px; height: 16px; border-radius: 50%; background: #ff3b30; border: 3px solid #fff; box-shadow: 0 0 6px #000; }
++  .dest-label { position: absolute; left: 50%; transform: translate(-50%, -28px); color: #fff; font: bold 15px sans-serif; text-shadow: 0 0 3px #000, 0 0 3px #000, 0 0 3px #000; white-space: nowrap; }
+   .mark { border-radius: 50%; border: 2px solid #000; }
+   .mark-label { position: absolute; left: 50%; transform: translate(-50%, -24px); font: bold 12px sans-serif; text-shadow: 0 0 3px #000, 0 0 3px #000, 0 0 3px #000; white-space: nowrap; }
+   .maplibregl-ctrl-attrib { font-size: 10px; opacity: .75; }
+@@ -24,7 +27,8 @@
+ <script>
+ 'use strict';
+ const QS = new URLSearchParams(location.search);
+-const KIOSK = QS.get('kiosk') || '';   // the V833 kiosk is display-only: nobody can grab the camera there, so a persisted 'free camera' must never pin it (2026-11-09)
++const KIOSK = QS.get('kiosk') || '';
++if (KIOSK) document.addEventListener('DOMContentLoaded', () => { const el = document.getElementById('range'); if (el) { el.style.right = 'auto'; el.style.left = '8px'; el.style.fontSize = '15px'; } });   // the V833 kiosk is display-only: nobody can grab the camera there, so a persisted 'free camera' must never pin it (2026-11-09)
+ const DECK = (QS.get('deck') || '').replace(/\/+$/, '');   // the deck app's origin for the API; '' = same origin (served by cyberdeck.py), ?deck=http://127.0.0.1:8130 when served elsewhere (tests)
+ // the follow constants, same values as deck/follow.js so the two engines move the deck identically
+ const POLL_MS = 200, EXTRAPOLATE_S = 3.5, CORRECT_S = 0.45, SPEED_EASE_S = 0.9, SNAP_M = 250, ARRIVAL_LAG_S = 0.20, MIN_SPEED_MPH = 2.5;
+@@ -39,19 +43,27 @@
+                police: ['#4f8bff', 'POLICE'], emergency: ['#4f8bff', 'EMERGENCY'], hazard: ['#ffe14f', 'HAZARD'] };
+ const AHEAD = '#ff8c1a', BEHIND = '#ffd58a';
+ let CFG = { satellite: 'esri', tomtom_key: '', maptiler_key: '', step_ms: 400, chase_pitch: 45 };
++// Sharpness (owner 2026-11-22, "the map looks a little fuzzy"): MapLibre picks the tile zoom by rounding, so a 256 px raster source
++// is drawn up to 1.4x enlarged at the middle of the view and ~2x in the near field of the tilted chase view. Declaring the tiles
++// SAT_TILE_PX wide instead makes it fetch a level deeper sooner: the imagery is always at or above the screen's resolution at the
++// centre (181 = 256 / sqrt 2: between 1x and 2x, about twice the tiles; 256 = the old behaviour; 128 = always 2x deeper, 4x the tiles).
++const SAT_TILE_PX = Math.max(96, Math.min(512, Number(QS.get('tilepx')) || 181));
++// without a fix the view parks over the last known position: north up, straight down, ~1.6 km across the display
++const PARK_ZOOM = 15.5, OVERVIEW_MAX_ZOOM = 16;
+ // tuning (measured 2026-11-06 at 70 mph on the Pi 5): renders/s x per-frame cost is the whole CPU story. 5 Hz at 58 deg pitch
+ // cost ~70% (as much as Cesium); 1 Hz top-down cost 21%. ?step=<ms>&pitch=<deg> on the URL override cyberdeck.yaml map: for tests.
+ const STEP_MS_QS = Number(QS.get('step')) || 0, PITCH_QS = QS.has('pitch') ? Number(QS.get('pitch')) : NaN;
+ const state = { heading: 0, viewHeading: NaN, viewRange: NaN, viewMode: '', mode: 'chase', active: false, fix: false, mph: 0, smMph: 0,
+                 lastT: 0, lastLat: NaN, lastLon: NaN, lastFixMs: 0, fixData: null, disp: null, errLat: 0, errLon: 0, lowQ: false, lagS: null,
+-                rangeSel: 'auto', rangeTurn: false, stepM: NaN, stepType: '', units: 'us', navPollT: 0 };
+-const route = { pts: null, cum: null, t: undefined, hint: 1, curAlong: 0, cutAlong: -1e9 };
+-let map = null, deckMarker = null, ready = false;
++                rangeSel: 'auto', rangeTurn: false, stepM: NaN, stepType: '', units: 'us', navPollT: 0,
++                provisional: false, overview: false, ovKey: '', parkKey: '', repark: false, live: null, pinAt: '' };
++const route = { pts: null, cum: null, t: undefined, hint: 1, curAlong: 0, cutAlong: -1e9, loadedT: null, dest: null };
++let map = null, deckMarker = null, deckEl = null, deckLabel = null, destMarker = null, destFor = '', ready = false;
+ 
+ function satSource() {
+   if (CFG.satellite === 'maptiler' && CFG.maptiler_key)
+     return { type: 'raster', tileSize: 512, maxzoom: 20, tiles: ['https://api.maptiler.com/tiles/satellite-v2/{z}/{x}/{y}.jpg?key=' + CFG.maptiler_key], attribution: '© MapTiler © OpenStreetMap contributors' };
+-  return { type: 'raster', tileSize: 256, maxzoom: 19, tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], attribution: 'Esri, Maxar, Earthstar Geographics' };
++  return { type: 'raster', tileSize: SAT_TILE_PX, maxzoom: 19, tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], attribution: 'Esri, Maxar, Earthstar Geographics' };
+ }
+ function trafficUrl() { return 'https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{z}/{x}/{y}.png?key=' + encodeURIComponent(CFG.tomtom_key) + '&ts=' + Math.floor(Date.now() / 120000); }
+ const line = c => ({ type: 'Feature', geometry: { type: 'LineString', coordinates: c.length >= 2 ? c : [] }, properties: {} });
+@@ -63,9 +75,9 @@
+   map = new maplibregl.Map({ container: 'm', interactive: false, attributionControl: { compact: true }, fadeDuration: 0, maxPitch: 60,
+                              pitch: 58, bearing: 0, zoom: 17, center: [-86.6, 34.7],
+                              style: { version: 8, sources: { sat: satSource() }, layers: [{ id: 'sat', type: 'raster', source: 'sat' }] } });
+-  const el = document.createElement('div'); el.className = 'deck';
++  const el = document.createElement('div'); el.className = 'deck'; el.style.visibility = 'hidden';
+   const lb = document.createElement('div'); lb.className = 'deck-label'; lb.textContent = 'cyberdeck'; el.appendChild(lb);
+-  deckMarker = new maplibregl.Marker({ element: el }).setLngLat([-86.6, 34.7]).addTo(map);
++  deckMarker = new maplibregl.Marker({ element: el }).setLngLat([-86.6, 34.7]).addTo(map); deckEl = el; deckLabel = lb;
+   map.on('load', () => {
+     if (CFG.tomtom_key) {                                                   // live traffic flow: TomTom raster tiles, refreshed every 2 min
+       map.addSource('traffic', { type: 'raster', tileSize: 256, tiles: [trafficUrl()] });
+@@ -94,6 +106,15 @@
+     if (typeof p.view_range === 'string') state.rangeSel = p.view_range;                       // the range preset, once the deck app serves it (nav.py view_range)
+     if (state.active) { if (performance.now() - state.navPollT > 950) { state.navPollT = performance.now(); pollNav(); } } else { state.stepM = NaN; state.stepType = ''; }
+     syncRoute(p.nav_active ? (p.route_t ?? null) : null);
++    state.provisional = !!p.route_provisional;                              // the route was planned from the last known position (no fix yet): shown whole
++    if (!p.fix) {
++      state.mph = 0;                                                        // nothing is carried forward without a fix: the pin settles on the last one
++      const k = p.last;                                                     // where the deck last had a fix (nav.py keeps it across restarts)
++      if (k && Number.isFinite(k.lat) && Number.isFinite(k.lon) && !state.fixData && !state.disp) {
++        state.disp = { lat: k.lat, lon: k.lon }; state.errLat = 0; state.errLon = 0;
++        if (Number.isFinite(k.heading)) state.heading = k.heading;
++      }
++    }
+     const posMoved = Number.isFinite(p.lat) && Number.isFinite(p.lon) && (p.lat !== state.lastLat || p.lon !== state.lastLon);
+     const timeMoved = Boolean(p.t && p.t !== state.lastT);
+     if (p.fix && Number.isFinite(p.lat) && Number.isFinite(p.lon) && (posMoved || timeMoved)) {
+@@ -125,14 +146,16 @@
+ // ---- the route: /gev/route [[lat, lon], ...] when its stamp changes; followed along the polyline while navigating
+ async function syncRoute(t) {
+   if (t === route.t) return; route.t = t;
+-  if (t == null) { route.pts = null; route.cum = null; setData('route-behind', empty()); setData('route-ahead', empty()); return; }
++  if (t == null) { route.pts = null; route.cum = null; route.loadedT = null; route.dest = null; setData('route-behind', empty()); setData('route-ahead', empty()); return; }
+   try {
+     const r = await (await fetch(DECK + '/gev/route', { cache: 'no-store' })).json();
+     const pts = (r.points || []).filter(p => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+     if (pts.length < 2) { route.pts = null; route.cum = null; return; }
+     const cum = [0];
+     for (let i = 1; i < pts.length; i++) { const k = M_PER_DEG * Math.cos(pts[i][0] * Math.PI / 180); cum.push(cum[i - 1] + Math.hypot((pts[i][1] - pts[i - 1][1]) * k, (pts[i][0] - pts[i - 1][0]) * M_PER_DEG)); }
+-    route.pts = pts; route.cum = cum; route.hint = 1; route.cutAlong = -1e9;
++    route.pts = pts; route.cum = cum; route.hint = 1; route.cutAlong = -1e9; route.loadedT = r.route_t ?? t;
++    const last = pts[pts.length - 1];
++    route.dest = { lat: Number.isFinite(r.dest_lat) ? r.dest_lat : last[0], lon: Number.isFinite(r.dest_lon) ? r.dest_lon : last[1], label: String(r.dest || 'destination') };
+   } catch (e) { /* keep the old route */ }
+ }
+ function pointAtAlong(along, hintSeg) {
+@@ -228,10 +251,16 @@
+     const decay = Math.exp(-dt / (state.lowQ ? 1.1 : CORRECT_S)); state.errLat *= decay; state.errLon *= decay;
+     state.disp.lat = est.lat + state.errLat; state.disp.lon = est.lon + state.errLon;
+   }
+-  if (!state.fix || !state.disp) return;
+-  deckMarker.setLngLat([state.disp.lon, state.disp.lat]); recutRoute();
+-  const mode = state.mode; if (mode !== 'chase' && mode !== 'top') return;
++  destMark();
++  if (!state.disp) return;                                                  // the deck has never had a fix: nothing to pin
++  drawPin();
++  const mode = state.mode; const follows = mode === 'chase' || mode === 'top';
++  if (follows && overviewStep()) return;                                    // the whole route, until the GPS locks
++  if (!state.fix) { if (follows) park(); return; }
++  recutRoute();
++  if (!follows) return;
+   if (t - state.lastFixMs > 30000) return;                                  // no fix for 30 s: let go of the camera
++  state.parkKey = ''; state.repark = false;
+   const sp = Number.isFinite(state.smMph) ? state.smMph : state.mph;
+   const target = rangeTarget(sp);                                            // metres of road ahead in view: AUTO (speed + next turn) or a preset
+   if (!Number.isFinite(state.viewRange) || state.viewMode !== mode) { state.viewRange = target; state.viewHeading = state.heading; state.viewMode = mode; }
+@@ -253,6 +282,58 @@
+   map.jumpTo({ center: [cLon, cLat], zoom, bearing, pitch });
+ }
+ 
++// ---- no fix (owner 2026-11-22): the pin stays at the last known position - this run's last fix, or the place nav.py remembered
++//      from an earlier run - grey and labelled as such; the view parks over it once and then nothing renders until something changes.
++//      A route asked for in that state is planned from the pin (nav.py: provisional) and shown WHOLE, north up, until the first
++//      fix: then nav.py plans the real route and the chase view takes over.
++function pill(t) { const el = document.getElementById('range'); if (el && t !== rangeTxt) { rangeTxt = t; el.textContent = t; } }
++function drawPin() {
++  const d = state.disp, at = d.lat.toFixed(6) + ',' + d.lon.toFixed(6);
++  if (at !== state.pinAt) { state.pinAt = at; deckMarker.setLngLat([d.lon, d.lat]); }
++  const live = !!state.fix;
++  if (live !== state.live) {
++    state.live = live; deckEl.style.visibility = 'visible';
++    deckEl.classList.toggle('last', !live); deckLabel.textContent = live ? 'cyberdeck' : 'last known position';
++  }
++}
++function park() {
++  pill('NO GPS FIX');
++  if (state.fixData && !state.repark) return;                               // a fix lost on the way: the view stays where it was (tunnel, garage)
++  const d = state.disp, key = d.lat.toFixed(5) + ',' + d.lon.toFixed(5);
++  if (key === state.parkKey) return;
++  state.parkKey = key; state.viewMode = ''; cam.lat = NaN;
++  map.jumpTo({ center: [d.lon, d.lat], zoom: PARK_ZOOM, bearing: 0, pitch: 0 });
++}
++function destMark() {                                                       // the destination keeps a red marker for the whole trip
++  const d = state.active ? route.dest : null, key = d ? d.lat + ',' + d.lon + ',' + d.label : '';
++  if (key === destFor) return; destFor = key;
++  if (destMarker) { destMarker.remove(); destMarker = null; }
++  if (!d) return;
++  const e = document.createElement('div'); e.className = 'dest';
++  const l = document.createElement('div'); l.className = 'dest-label'; l.textContent = d.label.split(',')[0].slice(0, 36); e.appendChild(l);
++  destMarker = new maplibregl.Marker({ element: e }).setLngLat([d.lon, d.lat]).addTo(map);
++}
++function overviewStep() {
++  const p = route.pts;
++  const want = state.active && state.provisional && !state.fix && !!p && p.length >= 2 && route.loadedT === route.t;
++  if (!want) {
++    if (state.overview) {                                                   // the GPS locked (the follow camera starts afresh) or the route was stopped (park again)
++      state.overview = false; state.ovKey = ''; state.viewMode = ''; cam.lat = NaN; state.parkKey = ''; state.repark = true; route.cutAlong = -1e9;
++    }
++    return false;
++  }
++  const d = state.disp, key = route.loadedT + '|' + p.length + '|' + d.lat.toFixed(4) + ',' + d.lon.toFixed(4);
++  state.overview = true; pill('ROUTE OVERVIEW \u00b7 waiting for GPS');
++  if (key === state.ovKey) return true;
++  state.ovKey = key;
++  let w = d.lon, e = d.lon, sth = d.lat, n = d.lat; const coords = [];
++  for (const q of p) { coords.push([q[1], q[0]]); if (q[1] < w) w = q[1]; if (q[1] > e) e = q[1]; if (q[0] < sth) sth = q[0]; if (q[0] > n) n = q[0]; }
++  if (route.dest) { w = Math.min(w, route.dest.lon); e = Math.max(e, route.dest.lon); sth = Math.min(sth, route.dest.lat); n = Math.max(n, route.dest.lat); }
++  setData('route-behind', empty()); setData('route-ahead', line(coords));
++  map.fitBounds([[w, sth], [e, n]], { padding: { top: 84, bottom: 56, left: 90, right: 90 }, bearing: 0, pitch: 0, animate: false, maxZoom: OVERVIEW_MAX_ZOOM });
++  return true;
++}
++
+ // ---- road info around the deck (/gev/alerts): ALPR / Flock readers, DOT events, Rad detections, reports - as DOM markers
+ const marks = new Map();
+ async function syncMarks() {
