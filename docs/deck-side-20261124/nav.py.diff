@@ -1,4 +1,4 @@
---- a/nav.py (deck, before)
+--- a/nav.py (deck, before 2026-11-24)
 +++ b/nav.py (deck, 2026-11-24)
 @@ -15,7 +15,7 @@
  The AI is BIMO's mind on the PC (HOME-LLM): the deck's ASK AI offers it the globe's tools (tools/list) plus navigate_to /
@@ -9,7 +9,7 @@
  
  # the globe's layers the deck offers on the MAP SET tab (ids = upstream's REGISTERED_LAYER_IDS, src/data/layerState.js); keyless unless noted
  GEV_LAYERS = [
-@@ -85,6 +85,33 @@
+@@ -85,6 +85,63 @@
  EARTH_M = 6371008.8
  
  
@@ -38,6 +38,36 @@
 +    t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)                                   # "1,234 Main Street"
 +    t = re.sub(r"(?<=\d)[ -](?=\d\b)(?=(?:\d[ -])*\d\s+[A-Za-z])", "", t) if re.match(r"^\d(?:[ -]\d)+\s+[A-Za-z]", t) else t   # "1 2 3 4 Main Street"
 +    return t if len(re.sub(r"[^A-Za-z0-9]", "", t)) >= 3 else ""
++
++
++# A word of the street's kind misheard over road noise (owner's first real take, 2026-11-24, at 70 mph: "... Memorial Wartway
++# Southwest" for Parkway). spoken_repair() is tried only after the place lookup found nothing: every word that is within two
++# letters of a street word, and is not one, becomes that word. The fuzzy lookup service does not do this (it answered that take
++# with places three states away), so the lookup is never widened - only the text is repaired and looked up once more.
++_STREET_WORDS = ("parkway", "boulevard", "avenue", "street", "drive", "road", "highway", "lane", "court", "circle", "place", "terrace", "trail",
++                 "turnpike", "expressway", "freeway", "northwest", "northeast", "southwest", "southeast", "north", "south", "east", "west")
++def _edits(a, b, limit=2):
++    """Levenshtein distance, given up (limit + 1) as soon as it is past the limit"""
++    if abs(len(a) - len(b)) > limit: return limit + 1
++    prev = list(range(len(b) + 1))
++    for i, ca in enumerate(a, 1):
++        cur = [i] + [0] * len(b)
++        for j, cb in enumerate(b, 1): cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
++        if min(cur) > limit: return limit + 1
++        prev = cur
++    return prev[-1]
++def spoken_repair(text):
++    """'130 Memorial Wartway Southwest' -> '130 Memorial Parkway Southwest'; the text unchanged when no word is a near miss"""
++    out = []
++    for w in str(text or "").split():
++        core = w.strip(",.").lower(); best = None
++        if len(core) >= 5 and core.isalpha() and core not in _STREET_WORDS:
++            for s in _STREET_WORDS:
++                if len(s) >= 5 and core[-2:] == s[-2:]:                          # the ending is what survives the noise: "-ay", "-rd", "-ue"
++                    n = _edits(core, s)
++                    if n <= 2 and (best is None or n < best[0]): best = (n, s)
++        out.append((best[1].capitalize() + ("," if w.endswith(",") else "")) if best else w)
++    return " ".join(out)
 +
 +
  def haversine_m(lat1, lon1, lat2, lon2):

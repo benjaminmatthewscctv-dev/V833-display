@@ -581,13 +581,42 @@ Not done / to watch on the road: the first real fix after a provisional route (r
 exercised by reading the code, there was no fix indoors; 145 KB frames while driving are ~3 Mbit/s on BIMO-NAV, drop to
 `wf_qscale: 7` if the audio stutters; `~/bimo/bimo-update.py` on the Pi is still the old tool (no `--shot`).
 
-## 8r. 1.4.2: touches that were cut in two, a lighter-touch level, SPEAK an address (2026-11-24; BUILT, NOT ON THE DISPLAY YET)
+## 8r. 1.4.2: touches that were cut in two, a lighter-touch level, SPEAK an address (2026-11-24; flashed the same day)
 
 Benjamin: "the touch seems to not work intermittently; certain numbers and letters are harder to press and you have to
 re-press until it registers - verify the firmware is reading the light touches", and "navigate by speaking the address".
-**1.4.2 is built and checked in the emulator only.** He was driving (the deck had a fix at 71 mph) when it was ready, so
-nothing was trial-run or flashed: do that when the car is parked and on power, trial run first as always. The deck side of
-SPEAK is deployed (diffs in `docs/deck-side-20261124/`, `*.bak-speak-1124` beside each file on the Pi).
+He was driving (the deck had a fix at 71 mph) when it was ready, so it waited; he then said to flash it ("I'm not
+currently using it") and it was trial-run and flashed from deckhub with the car still at 70 mph: `PONG ver=1.4.2
+size=1028096`, md5 b08d785a7aa269a50657aea6cde3cc27. The deck side of SPEAK is deployed (diffs in
+`docs/deck-side-20261124/`, `*.bak-speak-1124` and `*.bak-repair-1124` beside the files on the Pi).
+
+**On the real display (trial run, then from flash):**
+- Bus: a 1-byte status read takes 0.38 ms, 16 bytes 1.1 ms, so the 3 ms poll is cheap. HOME idle 1.5 % CPU as before.
+- The scripted reports (tap, quiet spell, lost lift, dropout, double tap) gave the same touches as in the emulator.
+- **Real touches (somebody used the panel during the trial, HIGH level 60 / 42): every tap was one touch and did what it was
+  aimed at, but the chip reports a resting finger only every 30-70 ms, not every scan (6 reports in 194 ms, 3 in 63 ms, 5 in
+  195 ms with a 93 ms gap; contact size 12-23), and four of six lifts still came by "no reports".** So the model above is
+  only half right: the lift reports are not lost to slow polling, the chip sends few reports for these touches at all. The
+  finger is barely over the threshold - which is what "light touches are hard" is. The old 90 ms rule sat inside the normal
+  spread of those gaps; 170 ms is outside everything seen (longest 106 ms).
+- That is the case for the LIGHTEST level (42 / 29). It was switched on during the trial and ran 190 s at 70 mph with
+  nobody touching: no phantom touch. **It is left ON** (`touch_hi_sens=2`); SYSTEM > TOUCH turns it back. No real touches
+  have been logged at that level yet: the first thing to read after a drive is `--log 400 | grep "touch: #"` - reports per
+  touch should now be close to one per 10 ms, and stray short touches where nobody pressed would be the sign to go back to HIGH.
+- Why the profile was rewritten on every boot: the chip comes up with the scan byte back at 0x0f (20 ms) while the thresholds
+  persist ("chip has touch 42 leave 29 ... scan 0x0f ..., want ... 0x05"). So the write at boot is needed; it is not a fault.
+- One risk taken knowingly: a double tap on one key whose lift report does not come and whose second tap lands within
+  170 ms of the first tap's last report is read as one touch. At the report rate seen at HIGH that could cost a double
+  letter typed fast; denser reports at LIGHTEST should bring the lift reports back. Watch "ll", "ee", "00" in the log.
+- SPEAK was used for real during the trial (8.6 s take at 70 mph): microphone -> deck -> Whisper -> lookup all worked, and
+  Whisper wrote one word of the street's kind wrong ("...way" misheard), so the lookup found nothing and the toast said so.
+  The fuzzy lookup service (Photon) is no help: it answers such text with places three states away. Added on the deck:
+  `nav.spoken_repair()` - after a failed lookup, a word within two letters of a street word (and with its ending) is made
+  that word and the lookup is tried once more. Deployed to the files; **it loads at the deck app's next start** (the app
+  was not restarted while he drove).
+- Still to do for SPEAK: the PC's speech-to-text (`D:\BiMo\tts\stt_server.py`, faster-whisper small.en, beam 1) primes
+  Whisper with BiMo's robot vocabulary for every take. An address take wants its own prompt (street words, the towns
+  around) and a wider beam; that is a change to BiMo's server and a restart of it, not made without asking.
 
 **What the display's own logs said** (8 boots, 100 logged touches, `/mnt/sd/bimo/logs`):
 - 13 of 100 touches were cut in two: "release by timeout", then a new press 18-38 ms later at exactly the same raw
@@ -622,12 +651,11 @@ SPEAK is deployed (diffs in `docs/deck-side-20261124/`, `*.bak-speak-1124` besid
 - Not changed: the chip's low-power scan after 15 s without a touch (0x8055; there is no documented "never"). The first tap
   after a long pause still meets a slower scan; the per-touch log shows the time since the last touch, so it can be judged.
 
-**Checked in the emulator** (`tools/emu/touch_sim.py`, new hub message `{"t":"tsim","s":"ms,fingers,id,x,y;..."}` = scripted
+**Checked in the emulator first** (`tools/emu/touch_sim.py`, new hub message `{"t":"tsim","s":"ms,fingers,id,x,y;..."}` = scripted
 chip reports through the real touch thread): tap, quiet spell, lost lift, dropout, double tap on one spot, second finger,
 lost lift + tap elsewhere; then typed on the on-screen keyboard and read back from the `nav_go` command: "hello" clean,
 "hello" with a quiet spell + lost lift + dropout, two thumbs ("as"), 1# toggling once. 11 of 11, and `drive_ui.py` still
-passes. **Not checked: the real chip** (poll timing on the real bus, whether the lift reports now arrive, the quiet spell).
-First thing after the trial run: `--log 100 | grep touch:` for the "i2c read of 1 byte" line and a few "touch: #" lines.
+passes. The real chip: see "On the real display" above.
 
 **SPEAK (a destination read aloud):**
 - Display: `voice_start_for(ip, "nav")` = the existing microphone take (voice.c, TCP 5837) with ` for=nav` in the header and

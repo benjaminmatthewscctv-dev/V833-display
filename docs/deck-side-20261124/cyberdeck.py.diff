@@ -1,14 +1,14 @@
---- a/cyberdeck.py (deck, before)
+--- a/cyberdeck.py (deck, before 2026-11-24)
 +++ b/cyberdeck.py (deck, 2026-11-24)
 @@ -30,6 +30,7 @@
      _pi_tools = None
  from core import State
  from stats import StatsFeed
-+from nav import spoken_destination
++from nav import spoken_destination, spoken_repair
  from nav import Nav, GevClient, DECK_TOOLS, gev_tool_specs, GEV_LAYERS, GEV_STYLES, GEV_MAPS
  import screen
  from bimo import Bimo
-@@ -2215,6 +2216,15 @@
+@@ -2215,6 +2216,21 @@
                      if not heard: return self._json(200, {"ok": False, "heard": "", "error": "I could not make out any words"})
                      r = deck.bimo.converse(heard, speak=True, surface=surface, mind=lambda t: deck.voice.ask(t), say=deck.voice.say)
                      return self._json(200, {"heard": heard, **r})
@@ -19,7 +19,13 @@
 +                    if not dest:
 +                        why = str(deck.state.get("voice.error") or "") if not heard else ""
 +                        return self._json(200, {"ok": False, "heard": heard, "dest": "", "message": ("I could not hear that (%s)" % why[:60]) if why else "I could not make out an address"})
-+                    msg = deck.nav.go(dest); deck.say_nav(msg)
++                    msg = deck.nav.go(dest)
++                    if not deck.state.get("nav.active", False) and msg.startswith("I couldn't find"):     # nothing by that name: a street word misheard?
++                        alt = spoken_repair(dest)
++                        if alt != dest:
++                            msg2 = deck.nav.go(alt)
++                            if deck.state.get("nav.active", False): dest, msg = alt, msg2
++                    deck.say_nav(msg)
 +                    return self._json(200, {"ok": bool(deck.state.get("nav.active", False)), "heard": heard, "dest": dest, "message": msg})
                  try: body = json.loads(raw or b"{}")
                  except ValueError: body = {}
