@@ -9,7 +9,7 @@
 static lv_obj_t *tabs[4], *pages[4];
 static lv_obj_t *aout_btn[3];
 static lv_obj_t *mode_btn[3], *ta_ap_ssid, *ta_ap_pass, *ta_sta_ssid, *ta_sta_pass, *sw_usb, *lbl_net_phase, *kv_ip, *kv_mac, *kv_usb, *scan_list;
-static lv_obj_t *sl_bright, *sl_vol, *sw_take, *sw_touch, *sw_tone, *sw_fill, *sw_sens, *sw_click, *sw_front;
+static lv_obj_t *sl_bright, *sl_vol, *sw_take, *sw_touch, *sw_tone, *sw_fill, *sw_sens, *sw_sens2, *sw_click, *sw_front;
 static lv_obj_t *kv_bssid, *kv_ver, *kv_up, *kv_mem, *kv_cpu, *kv_build, *kv_touch, *kv_sd, *log_lbl, *chart;
 void touch_stats(int *presses, int *x, int *y, int *down);   /* main.c */
 static lv_chart_series_t *ser_cpu;
@@ -73,7 +73,12 @@ static void sw_cb(lv_event_t *e)
     else if (o == sw_click) g_cfg.ui_click = on;
     else if (o == sw_front) { g_cfg.front_cam = on; ui_set_cam_pause_for_view(); }
     else if (o == sw_fill) { g_cfg.mirror_fit = on; mirror_set_fill(on); }
-    else if (o == sw_sens) {
+    else if (o == sw_sens || o == sw_sens2) {
+        /* two switches, three levels: off/off = factory, HIGH = 60 %, + LIGHTEST = 42 % of the factory thresholds */
+        int hi = lv_obj_has_state(sw_sens, LV_STATE_CHECKED), mx = lv_obj_has_state(sw_sens2, LV_STATE_CHECKED);
+        if (o == sw_sens2 && mx && !hi) { lv_obj_add_state(sw_sens, LV_STATE_CHECKED); hi = 1; }
+        if (o == sw_sens && !hi && mx) { lv_obj_clear_state(sw_sens2, LV_STATE_CHECKED); mx = 0; }
+        on = hi ? (mx ? 2 : 1) : 0;
         g_cfg.touch_hi_sens = on;
         int r = touch_set_sensitivity(on), tl = 0, ll = 0; touch_sensitivity_levels(&tl, &ll);
         char b[64]; snprintf(b, sizeof b, r == 0 ? "thresholds now %d / %d" : "controller refused the change (%d)", r == 0 ? tl : r, ll);
@@ -320,7 +325,8 @@ void view_system_build(lv_obj_t *c)
     }
     lv_obj_t *d2 = ui_flex_col(p, 700, 360, 10); lv_obj_set_pos(d2, 700, 0);
     ui_caption(d2, "TOUCH");
-    sw_sens = sw(d2, "High touch sensitivity (lower GT911 thresholds)", g_cfg.touch_hi_sens);
+    sw_sens = sw(d2, "High touch sensitivity (lower GT911 thresholds)", g_cfg.touch_hi_sens >= 1);
+    sw_sens2 = sw(d2, "Lightest touch (a brush of the finger registers)", g_cfg.touch_hi_sens >= 2);
     lv_obj_add_event_cb(ui_button(d2, "CALIBRATE TOUCH", 220, 44, C_ACCENT), cal_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(ui_button(d2, "RESET TOUCH MAP", 220, 36, C_INFO), calreset_cb, LV_EVENT_CLICKED, NULL);
     ui_caption(d2, "POWER");

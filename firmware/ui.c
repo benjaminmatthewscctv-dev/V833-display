@@ -490,9 +490,13 @@ static void kb_event(lv_event_t *e)
 {
     lv_event_code_t c = lv_event_get_code(e);
     if (c == LV_EVENT_READY || c == LV_EVENT_CANCEL) {
+        lv_obj_t *ta = lv_keyboard_get_textarea(kb);
         lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
         lv_keyboard_set_textarea(kb, NULL);
         ui_mark_dirty();
+        /* the tick: tell the box it was typed into (LVGL would have, had the box still been attached) - a destination
+         * box starts its route on it (view_gps.c) */
+        if (c == LV_EVENT_READY && ta) lv_obj_send_event(ta, LV_EVENT_READY, NULL);
     }
 }
 static void ta_focus(lv_event_t *e)
@@ -507,6 +511,7 @@ static void ta_focus(lv_event_t *e)
     }
 }
 int  ui_keyboard_shown(void) { return kb && !lv_obj_has_flag(kb, LV_OBJ_FLAG_HIDDEN); }
+void ui_keyboard_hide(void) { if (ui_keyboard_shown()) { lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN); lv_keyboard_set_textarea(kb, NULL); ui_mark_dirty(); } }
 void ui_keyboard_attach(lv_obj_t *ta)
 {
     lv_obj_add_event_cb(ta, ta_focus, LV_EVENT_ALL, NULL);
@@ -748,6 +753,7 @@ static void fast_tick(lv_timer_t *t)
 {
     (void)t;
     cal_tick();
+    view_gps_speak_poll();
     uint32_t ft0 = tick_ms();
     if (cur_view >= 0 && VIEWS[cur_view].tick) VIEWS[cur_view].tick();
     if (tick_ms() - ft0 > 40) blog("prof: view %s tick took %u ms", VIEWS[cur_view].name, tick_ms() - ft0);
@@ -775,8 +781,8 @@ static void fast_tick(lv_timer_t *t)
         if (!strcmp(vn, "dump_front")) cam_request_dump(g_front);
         { extern volatile int g_bilinear; if (!strcmp(vn, "blit_nn")) g_bilinear = 0; if (!strcmp(vn, "blit_bl")) g_bilinear = 1; }
         if (!strcmp(vn, "dump_rear")) cam_request_dump(g_rear);
-        if (!strcmp(vn, "sens_hi") || !strcmp(vn, "sens_lo")) {   /* remote test hook for the sensitivity toggle */
-            g_cfg.touch_hi_sens = !strcmp(vn, "sens_hi"); touch_set_sensitivity(g_cfg.touch_hi_sens); cfg_save();
+        if (!strcmp(vn, "sens_hi") || !strcmp(vn, "sens_lo") || !strcmp(vn, "sens_max")) {   /* remote test hook for the sensitivity setting */
+            g_cfg.touch_hi_sens = !strcmp(vn, "sens_max") ? 2 : !strcmp(vn, "sens_hi"); touch_set_sensitivity(g_cfg.touch_hi_sens); cfg_save();
         }
         for (int i = 0; i < V_COUNT; i++) {
             static const char *keys[V_COUNT] = { "deck", "mirror", "cams", "radar", "gps", "bimo", "cyberdeck", "studio", "system" };

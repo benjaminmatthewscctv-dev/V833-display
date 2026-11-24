@@ -13,7 +13,7 @@
 #include "lvgl/lvgl.h"
 #include "camera.h"
 
-#define BIMO_VERSION      "1.4.1"
+#define BIMO_VERSION      "1.4.2"
 #define BIMO_NAME         "BIMO-DISPLAY"
 
 /* logical UI geometry (landscape) */
@@ -99,7 +99,7 @@ typedef struct {
     char hostname[32];
     int   tcal_valid;       /* touch calibration: lx = a*rx + b*ry + c ; ly = d*rx + e*ry + f */
     float tcal[6];
-    int   touch_hi_sens;    /* 1 = lowered GT911 touch/leave thresholds */
+    int   touch_hi_sens;    /* GT911 touch/leave thresholds: 0 factory, 1 = 60 %, 2 = 42 % (lightest touch) */
     int   gps_src;          /* GPS view source: 0 auto, 1 deck, 2 phone */
     int   gps_log;          /* 1 = log fixes to the SD card (1 Hz CSV) */
     int   gps_map;          /* GPS view: 1 = MAP (the deck's map stream), 0 = DETAILS */

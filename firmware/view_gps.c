@@ -4,6 +4,7 @@
  * deck) or the phone directly (DeckD). Source choice, trip meter, compass,
  * and a 1 Hz CSV log on the SD card. */
 #include "ui_internal.h"
+#include "voice.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -121,13 +122,83 @@ int view_gps_go(const char *txt)
     return 0;
 }
 static void go_text(lv_obj_t *ta) { view_gps_go(lv_textarea_get_text(ta)); }
+/* ---- SPEAK (owner 2026-11-24): read the address out and the route starts. The take goes to the deck like a BIMO take
+ * (voice.c, port 5837) but marked "for=nav": the deck transcribes it, starts the route itself and answers with a hub
+ * "heard" message - what it heard goes into the WHERE TO? boxes and the recent places, so a wrong word can be fixed
+ * on the keyboard. A second press ends the take early. view_gps_speak_poll() runs on every UI tick, in any view. */
+static lv_obj_t *speak_btn[3]; static int speak_n = 0;
+static int speak_on = 0, speak_last = 0; static uint32_t speak_sent_ms = 0, speak_gen = 0;
+static void speak_label(const char *txt, lv_color_t col)
+{
+    for (int i = 0; i < speak_n; i++) if (speak_btn[i]) { ui_text(lv_obj_get_child(speak_btn[i], 0), txt); ui_text_color(lv_obj_get_child(speak_btn[i], 0), col); }
+}
+void view_gps_speak(void)
+{
+    int st = voice_state();
+    if (st >= 1 && st <= 3) { if (speak_on) voice_stop(); else ui_toast("SPEAK", "the microphone is busy with BIMO", C_WARN); return; }
+    hub_client_t cl;
+    if (hub_client_by_role("deck", &cl) != 0) { ui_toast("SPEAK", "the cyberdeck is not on the hub", C_WARN); return; }
+    hub_heard_t h; speak_gen = hub_heard(&h);
+    if (voice_start_for(cl.ip, "nav") != 0) { ui_toast("SPEAK", voice_error()[0] ? voice_error() : "the microphone would not start", C_WARN); return; }
+    speak_on = 1; speak_last = 0; speak_sent_ms = 0;
+    ui_toast("SPEAK", "say the address, then pause", C_OK);
+}
+static void speak_cb(lv_event_t *e) { (void)e; view_gps_speak(); }
+void view_gps_speak_poll(void)
+{
+    if (!speak_on) return;
+    int st = voice_state();
+    if (speak_sent_ms) {                                  /* the take is with the deck: wait for what it heard */
+        hub_heard_t h; uint32_t g = hub_heard(&h);
+        if (g != speak_gen && !strcmp(h.what, "nav")) {
+            speak_on = 0; speak_label("SPEAK", C_FG);
+            if (h.text[0]) {
+                if (side_ta) lv_textarea_set_text(side_ta, h.text);
+                if (nav_ta) lv_textarea_set_text(nav_ta, h.text);
+                if (h.ok) nav_recent_add(h.text);
+            }
+            ui_toast(h.ok ? "NAVIGATE" : "SPEAK", h.msg[0] ? h.msg : h.ok ? "routing" : "I could not make that out", h.ok ? C_OK : C_WARN);
+        } else if (tick_ms() - speak_sent_ms > 60000) {
+            speak_on = 0; speak_label("SPEAK", C_FG); ui_toast("SPEAK", "no answer from the cyberdeck", C_WARN);
+        }
+        return;
+    }
+    if (st == speak_last) return;
+    speak_last = st;
+    if (st == 2) speak_label("LISTENING", C_OK);
+    else if (st == 3) speak_label("HEARING", C_ACCENT);
+    else if (st == 4) { speak_sent_ms = tick_ms(); if (!speak_sent_ms) speak_sent_ms = 1; speak_label("FINDING", C_INFO); ui_toast("SPEAK", "heard you - finding the address...", C_INFO); }
+    else if (st == 0 || st == -1) {
+        speak_on = 0; speak_label("SPEAK", C_FG);
+        ui_toast("SPEAK", voice_error()[0] ? voice_error() : "heard nothing", C_WARN);
+    }
+}
+lv_obj_t *view_gps_speak_button(lv_obj_t *parent, int w, int h)
+{
+    lv_obj_t *b = ui_button(parent, "SPEAK", w, h, C_INFO);
+    lv_obj_add_event_cb(b, speak_cb, LV_EVENT_CLICKED, NULL);
+    if (speak_n < 3) speak_btn[speak_n++] = b;
+    return b;
+}
 static void go_cb(lv_event_t *e) { (void)e; go_text(nav_ta); }
 static void side_go_cb(lv_event_t *e) { (void)e; go_text(side_ta); }
 /* the keyboard covers the bottom 300 px: while the column's box is being typed in, lift it above the keyboard
  * (view_gps_tick drops it back once the keyboard folds) */
 static int side_ta_lifted = 0;
+/* the keyboard's tick or ENTER on a destination box starts the route: the GO button is under the keyboard while it is up,
+ * and that was two more presses (fold the keyboard, then GO). ENTER reaches a one-line box twice; once is enough. */
+static void ta_ready(lv_obj_t *ta)
+{
+    static uint32_t last = 0;
+    ui_keyboard_hide();
+    if (last && tick_ms() - last < 1200) return;
+    const char *t = lv_textarea_get_text(ta);
+    if (t && t[0]) { last = tick_ms(); if (!last) last = 1; go_text(ta); }
+}
+static void nav_ta_ev(lv_event_t *e) { if (lv_event_get_code(e) == LV_EVENT_READY) ta_ready(lv_event_get_target(e)); }
 static void side_ta_ev(lv_event_t *e)
 {
+    if (lv_event_get_code(e) == LV_EVENT_READY) ta_ready(side_ta);
     if (lv_event_get_code(e) == LV_EVENT_CLICKED && !side_ta_lifted) { side_ta_lifted = 1; lv_obj_align(side_ta, LV_ALIGN_TOP_LEFT, 0, 356); lv_obj_move_foreground(side_ta); ui_mark_dirty(); }
 }
 void view_gps_stop(void)
@@ -535,8 +606,12 @@ void view_gps_build(lv_obj_t *c)
     lv_textarea_set_one_line(side_ta, 1); lv_textarea_set_placeholder_text(side_ta, "place or address");
     lv_obj_set_style_bg_color(side_ta, C_BG2, 0); ui_text_color(side_ta, C_FG); lv_obj_set_style_border_color(side_ta, C_LINE2, 0);
     lv_obj_set_style_text_font(side_ta, F_SM, 0); ui_keyboard_attach(side_ta); lv_obj_add_event_cb(side_ta, side_ta_ev, LV_EVENT_ALL, NULL);
-    side_go = ui_button(side, "GO", (SIDE_W - 24) / 2 - 4, 62, C_OK); lv_obj_align(side_go, LV_ALIGN_TOP_LEFT, 0, SIDE_TA_Y + 54); lv_obj_add_event_cb(side_go, side_go_cb, LV_EVENT_CLICKED, NULL);
-    side_stop = ui_button(side, "STOP", (SIDE_W - 24) / 2 - 4, 62, C_ALERT); lv_obj_align(side_stop, LV_ALIGN_TOP_LEFT, (SIDE_W - 24) / 2 + 4, SIDE_TA_Y + 54); lv_obj_add_event_cb(side_stop, stop_cb, LV_EVENT_CLICKED, NULL);
+    {   /* SPEAK | GO | STOP across the column */
+        int cw = SIDE_W - 24, sw_ = cw * 40 / 100, bw = (cw - sw_ - 8) / 2;
+        lv_obj_t *sp = view_gps_speak_button(side, sw_, 62); lv_obj_align(sp, LV_ALIGN_TOP_LEFT, 0, SIDE_TA_Y + 54);
+        side_go = ui_button(side, "GO", bw, 62, C_OK); lv_obj_align(side_go, LV_ALIGN_TOP_LEFT, sw_ + 4, SIDE_TA_Y + 54); lv_obj_add_event_cb(side_go, side_go_cb, LV_EVENT_CLICKED, NULL);
+        side_stop = ui_button(side, "STOP", bw, 62, C_ALERT); lv_obj_align(side_stop, LV_ALIGN_TOP_LEFT, sw_ + bw + 8, SIDE_TA_Y + 54); lv_obj_add_event_cb(side_stop, stop_cb, LV_EVENT_CLICKED, NULL);
+    }
     lv_obj_set_style_text_font(lv_obj_get_child(side_go, 0), F_LG, 0); lv_obj_set_style_text_font(lv_obj_get_child(side_stop, 0), F_LG, 0);
     /* SPOKEN VOICE controls in the full-screen map right sidebar */
     lv_obj_t *vcap = ui_caption(side, "SPOKEN VOICE"); lv_obj_align(vcap, LV_ALIGN_TOP_LEFT, 0, SIDE_TA_Y + 124);
@@ -586,10 +661,11 @@ void view_gps_build(lv_obj_t *c)
     nav_step = ui_label(M, "", F_LG, C_FG); lv_obj_align(nav_step, LV_ALIGN_TOP_LEFT, 0, 454); lv_obj_set_width(nav_step, 460); lv_label_set_long_mode(nav_step, LV_LABEL_LONG_DOT);
     nav_dist = ui_label(M, "", F_SM, C_ACCENT); lv_obj_align(nav_dist, LV_ALIGN_TOP_LEFT, 0, 482);
     nav_rem = ui_label(M, "", F_XS, C_MUTED); lv_obj_align(nav_rem, LV_ALIGN_TOP_LEFT, 0, 502);
-    nav_ta = lv_textarea_create(M); lv_obj_set_size(nav_ta, 300, 38); lv_obj_align(nav_ta, LV_ALIGN_TOP_LEFT, 0, 524);
+    nav_ta = lv_textarea_create(M); lv_obj_set_size(nav_ta, 196, 38); lv_obj_align(nav_ta, LV_ALIGN_TOP_LEFT, 0, 524);
+    { lv_obj_t *sp = view_gps_speak_button(M, 100, 38); lv_obj_align(sp, LV_ALIGN_TOP_LEFT, 202, 524); }
     lv_textarea_set_one_line(nav_ta, 1); lv_textarea_set_placeholder_text(nav_ta, "place or address");
     lv_obj_set_style_bg_color(nav_ta, C_BG2, 0); ui_text_color(nav_ta, C_FG); lv_obj_set_style_border_color(nav_ta, C_LINE2, 0);
-    lv_obj_set_style_text_font(nav_ta, F_SM, 0); ui_keyboard_attach(nav_ta);
+    lv_obj_set_style_text_font(nav_ta, F_SM, 0); ui_keyboard_attach(nav_ta); lv_obj_add_event_cb(nav_ta, nav_ta_ev, LV_EVENT_READY, NULL);
     btn_go = ui_button(M, "GO", 70, 38, C_OK); lv_obj_align(btn_go, LV_ALIGN_TOP_LEFT, 308, 524); lv_obj_add_event_cb(btn_go, go_cb, LV_EVENT_CLICKED, NULL);
     btn_stop = ui_button(M, "STOP", 76, 38, C_ALERT); lv_obj_align(btn_stop, LV_ALIGN_TOP_LEFT, 384, 524); lv_obj_add_event_cb(btn_stop, stop_cb, LV_EVENT_CLICKED, NULL);
     det_vmute = ui_button(M, "MUTE", 96, 38, C_WARN); lv_obj_align(det_vmute, LV_ALIGN_TOP_LEFT, 0, 570);

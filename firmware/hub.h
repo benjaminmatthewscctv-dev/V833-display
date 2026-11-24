@@ -137,6 +137,8 @@ uint32_t hub_nav_gen(void);
 void hub_send_cmd(int id, const char *ctrl_id, const char *text);   /* {"t":"cmd",...} to one node */
 int  hub_chat_all(hub_chat_t *out, int max);                        /* the conversation, oldest first; returns count */
 uint32_t hub_chat_gen(void);
+typedef struct { int ok; char what[12]; char text[96]; char msg[140]; } hub_heard_t;   /* the deck's answer to a spoken take that was "for" something */
+uint32_t hub_heard(hub_heard_t *out);                                  /* a counter that moves with each answer (0 = none yet) */
 void hub_chat_local(const char *who, const char *text);              /* add a line from the display itself (echo of what was typed) */
 
 #endif

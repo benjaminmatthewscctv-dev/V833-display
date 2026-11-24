@@ -25,7 +25,7 @@
 
 static volatile int state = 0, level = 0, stop_req = 0;
 static volatile uint32_t secs = 0;
-static char err[80] = "", deck_ip[20] = "";
+static char err[80] = "", deck_ip[20] = "", purpose[12] = "";
 static pthread_t th;
 
 static void *voice_thread(void *a)
@@ -43,7 +43,8 @@ static void *voice_thread(void *a)
         snprintf(err, sizeof err, "deck voice port %s:%d unreachable", deck_ip, PORT_VOICE); state = -1; close(fd); audio_mic_close(mic); return NULL;
     }
     int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    char hdr[120]; int hn = snprintf(hdr, sizeof hdr, "BMV1 rate=%d ch=1 name=%s\n", RATE, g_cfg.hostname);
+    char hdr[140]; int hn = snprintf(hdr, sizeof hdr, "BMV1 rate=%d ch=1 name=%s%s%s\n", RATE, g_cfg.hostname, purpose[0] ? " for=" : "", purpose);
+    uint32_t silence_ms = purpose[0] ? 1800 : SILENCE_MS;
     if (send(fd, hdr, hn, MSG_NOSIGNAL) != hn) { snprintf(err, sizeof err, "deck dropped the voice link"); state = -1; close(fd); audio_mic_close(mic); return NULL; }
     state = 2;
     static int16_t raw[FRAME * 2]; static int16_t mono[FRAME];
@@ -60,7 +61,7 @@ static void *voice_thread(void *a)
         if (rms > SPEECH_RMS) { last_speech = now; if (!spoke) { spoke = 1; state = 3; } }
         if (send(fd, mono, n * 2, MSG_NOSIGNAL) != n * 2) { snprintf(err, sizeof err, "deck dropped the voice link"); state = -1; break; }
         if (stop_req) break;
-        if (spoke && now - last_speech > SILENCE_MS) break;
+        if (spoke && now - last_speech > silence_ms) break;
         if (!spoke && now - t0 > NO_SPEECH_MS) { snprintf(err, sizeof err, "heard nothing"); break; }
         if (now - t0 > VOICE_MAX_S * 1000) break;
     }
@@ -74,11 +75,15 @@ static void *voice_thread(void *a)
     return NULL;
 }
 
-int voice_start(const char *ip)
+int voice_start(const char *ip) { return voice_start_for(ip, ""); }
+const char *voice_purpose(void) { return purpose; }
+int voice_start_for(const char *ip, const char *what)
 {
     if (state == 1 || state == 2 || state == 3) return -1;
+    snprintf(purpose, sizeof purpose, "%s", what ? what : "");
     if (!ip || !ip[0]) { snprintf(err, sizeof err, "no deck on the hub"); state = -1; return -1; }
     strncpy(deck_ip, ip, sizeof deck_ip - 1); stop_req = 0;
+    state = 1; err[0] = 0;            /* before the thread runs: the last take's result must not be read as this one's */
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 128 * 1024); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &at, voice_thread, NULL) != 0) { snprintf(err, sizeof err, "no thread"); state = -1; return -1; }
     return 0;

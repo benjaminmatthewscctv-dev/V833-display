@@ -581,6 +581,70 @@ Not done / to watch on the road: the first real fix after a provisional route (r
 exercised by reading the code, there was no fix indoors; 145 KB frames while driving are ~3 Mbit/s on BIMO-NAV, drop to
 `wf_qscale: 7` if the audio stutters; `~/bimo/bimo-update.py` on the Pi is still the old tool (no `--shot`).
 
+## 8r. 1.4.2: touches that were cut in two, a lighter-touch level, SPEAK an address (2026-11-24; BUILT, NOT ON THE DISPLAY YET)
+
+Benjamin: "the touch seems to not work intermittently; certain numbers and letters are harder to press and you have to
+re-press until it registers - verify the firmware is reading the light touches", and "navigate by speaking the address".
+**1.4.2 is built and checked in the emulator only.** He was driving (the deck had a fix at 71 mph) when it was ready, so
+nothing was trial-run or flashed: do that when the car is parked and on power, trial run first as always. The deck side of
+SPEAK is deployed (diffs in `docs/deck-side-20261124/`, `*.bak-speak-1124` beside each file on the Pi).
+
+**What the display's own logs said** (8 boots, 100 logged touches, `/mnt/sd/bimo/logs`):
+- 13 of 100 touches were cut in two: "release by timeout", then a new press 18-38 ms later at exactly the same raw
+  coordinates. The chip goes quiet for ~110-130 ms shortly after a touch-down, about one touch in eight, and the rule
+  "no report for 90 ms = released" ended the touch there. To the UI that is a second tap: a letter typed twice, and for the
+  keys that act on release (SHIFT, 1#, ABC, backspace, enter) the mode switched and switched straight back - "it did not
+  register". On HOME / the rail the second tap landed on whatever the new view put under the finger.
+- Half of all releases (50 of 98) came by that timeout, not by the chip's "no fingers" report. The report register is polled:
+  a scan whose result finds the last report still unread is dropped, and at a 5 ms scan and a 10 ms poll that was every
+  second one, lift reports included.
+- No I2C errors and no slow reads in any boot. The thresholds really were the HIGH profile (touch 60 / leave 42; factory
+  100 / 70), so "light touches" were being read as far as the chip's settings go.
+- The log line "sensitivity HIGH" on every boot means the profile is rewritten into the chip each start although it was
+  read back as already set; 1.4.2 logs which byte differs ("touch: chip has ... want ...") so that can be settled.
+
+**What 1.4.2 does (main.c touch_thread / touch_read):**
+- A touch ends 45 ms after a "no fingers" report (if the finger is back near the same spot inside that time it is the same
+  touch: a light finger drops out for a scan or two), or after 170 ms without any report. The quiet spell no longer splits it.
+- Scan 10 ms (was 5), and while a finger is down the status byte alone is polled every 3 ms, so each scan finds its last
+  report read and the lift report gets through.
+- Two points are read: a second finger coming down while the first is still on the glass (two thumbs) is a press of its
+  own at once; before, it was ignored until the first finger lifted.
+- A new touch that begins while LVGL still holds the last one is delivered as RELEASED then PRESSED in one read.
+- Scroll threshold 10 -> 24 px: a tap that slid a few pixels on a list was taken for a scroll and its click dropped.
+- One log line per touch (first 400 per boot): duration, reports, longest gap, contact size, how it ended, time since the
+  last touch. "It did not take my press" can now be looked up: `bimo-update.py --log 200 | grep "touch: #"`.
+- SYSTEM > TOUCH has a second switch, "Lightest touch" = 42 % of the factory thresholds (42 / 29). `touch_hi_sens` is now
+  0 / 1 / 2. It is OFF: it could not be watched for phantom touches with nobody at the panel, which is the test it needs
+  before it is left on in a car. Hub hook: view name `sens_max` (`sens_hi`, `sens_lo`).
+- The keyboard's tick (and ENTER) on a destination box starts the route. GO sits under the keyboard while it is up; it used
+  to take two more presses.
+- Not changed: the chip's low-power scan after 15 s without a touch (0x8055; there is no documented "never"). The first tap
+  after a long pause still meets a slower scan; the per-touch log shows the time since the last touch, so it can be judged.
+
+**Checked in the emulator** (`tools/emu/touch_sim.py`, new hub message `{"t":"tsim","s":"ms,fingers,id,x,y;..."}` = scripted
+chip reports through the real touch thread): tap, quiet spell, lost lift, dropout, double tap on one spot, second finger,
+lost lift + tap elsewhere; then typed on the on-screen keyboard and read back from the `nav_go` command: "hello" clean,
+"hello" with a quiet spell + lost lift + dropout, two thumbs ("as"), 1# toggling once. 11 of 11, and `drive_ui.py` still
+passes. **Not checked: the real chip** (poll timing on the real bus, whether the lift reports now arrive, the quiet spell).
+First thing after the trial run: `--log 100 | grep touch:` for the "i2c read of 1 byte" line and a few "touch: #" lines.
+
+**SPEAK (a destination read aloud):**
+- Display: `voice_start_for(ip, "nav")` = the existing microphone take (voice.c, TCP 5837) with ` for=nav` in the header and
+  1.8 s of silence to end it (an address is read with pauses). SPEAK buttons: HOME's NAVIGATE tile (where STOP ROUTE shows
+  while a route runs), the map column (SPEAK | GO | STOP) and DETAILS. A second press ends the take early. The label follows
+  it (LISTENING / HEARING / FINDING). The answer is a new hub message `{"t":"heard","for":"nav","ok":..,"text":..,"msg":..}`:
+  the text goes into both WHERE TO? boxes and the recent places, the message into a toast.
+- Deck: `deck_agent.py` sends a `for=nav` take to the cyberdeck app's new `POST /nav/listen` (raw PCM) ->
+  `voice.transcribe()` (the home PC's Whisper over Tailscale, as BIMO uses) -> `nav.spoken_destination()` -> `nav.go()`.
+  `spoken_destination` takes off "navigate to / take me to / the address", a closing full stop, joins a house number read
+  digit by digit ("one two three four Main Street", "1 2 3 4 ..", "1,234 ..") and refuses what Whisper invents from
+  silence ("Thank you.", "[BLANK_AUDIO]"). Checked end to end on the deck with a synthesized voice through port 5837:
+  "Navigate to One Tranquility Base, Huntsville, Alabama." -> a route to Tranquility Base, Huntsville. The display's own
+  microphone path into it is the part that waits for 1.4.2.
+- It needs the PC's speech-to-text reachable from the car (phone hotspot + Tailscale), like BIMO's voice. Without it the
+  toast says it could not hear.
+
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the
    rail/top bar (like MIRROR's FULL, `ui_fullscreen`) and uses the whole 1600x720 would need the renderer to send

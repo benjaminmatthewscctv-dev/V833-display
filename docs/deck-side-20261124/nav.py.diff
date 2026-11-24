@@ -1,0 +1,45 @@
+--- a/nav.py (deck, before)
++++ b/nav.py (deck, 2026-11-24)
+@@ -15,7 +15,7 @@
+ The AI is BIMO's mind on the PC (HOME-LLM): the deck's ASK AI offers it the globe's tools (tools/list) plus navigate_to /
+ stop_navigation / where_am_i, runs what it calls here, and hands a show_in_gods_eye_view answer to the globe.
+ """
+-import json, math, os, threading, time, urllib.parse, urllib.request
++import json, math, os, re, threading, time, urllib.parse, urllib.request
+ 
+ # the globe's layers the deck offers on the MAP SET tab (ids = upstream's REGISTERED_LAYER_IDS, src/data/layerState.js); keyless unless noted
+ GEV_LAYERS = [
+@@ -85,6 +85,33 @@
+ EARTH_M = 6371008.8
+ 
+ 
++# ---- a destination that was SPOKEN (the BIMO display's SPEAK button -> cyberdeck.py /nav/listen), owner 2026-11-24:
++# "read off the address and have it automatically route there". The speech-to-text returns a sentence; the place lookup wants
++# the address. spoken_destination() takes off what people say around it ("navigate to ...", a closing full stop), joins a house
++# number that was read digit by digit, and refuses the phrases Whisper invents when it is handed silence or road noise.
++_SPOKEN_LEAD = re.compile(r"^(?:(?:hey|ok|okay)\s+\w+[,.!]?\s+)?(?:please\s+)?(?:(?:can|could|would) you\s+)?"
++                          r"(?:navigate(?:\s+(?:me|us))?(?:\s+to)?|(?:take|bring|get|drive|route)\s+(?:me|us)\s+to|(?:drive|route|go|head|let'?s go|get directions|directions)\s+to|search for|find)"
++                          r"\s+(?:the address\s+)?", re.I)
++_SPOKEN_DIGIT = {"zero": "0", "oh": "0", "o": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"}
++_SPOKEN_NOISE = {"", "you", "thank you", "thanks", "thanks for watching", "thank you for watching", "bye", "okay", "ok", "so", "the", "yeah", "uh", "um", "hmm",
++                 "music", "silence", "applause", "blank audio", "no audio", "subtitles by the amara org community", "i'm sorry", "please subscribe"}
++def spoken_destination(text):
++    """'Navigate to one two three Main Street, Huntsville.' -> '123 Main Street, Huntsville'; '' when nothing usable was said"""
++    t = " ".join(str(text or "").replace("\u2019", "'").split())
++    t = re.sub(r"[\[(][^\])]*[\])]", " ", t).strip()                           # [BLANK_AUDIO], (music)
++    if re.sub(r"[^a-z' ]", "", t.lower()).strip() in _SPOKEN_NOISE: return ""
++    t = _SPOKEN_LEAD.sub("", t, count=1)                                        # "ok deck, please navigate to the address ..."
++    t = re.sub(r"^(?:the address is|address is|the address|address|to)\s*[:,]?\s+", "", t, flags=re.I)
++    t = t.strip(" .!?\"'")
++    w = t.split(); n = 0; digits = ""
++    while n < len(w) and w[n].lower().strip(",.") in _SPOKEN_DIGIT and (n > 0 or w[n].lower() not in ("o", "oh")):   # a house number read digit by digit
++        digits += _SPOKEN_DIGIT[w[n].lower().strip(",.")]; n += 1
++    if n >= 2 and n < len(w): t = digits + " " + " ".join(w[n:])
++    t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)                                   # "1,234 Main Street"
++    t = re.sub(r"(?<=\d)[ -](?=\d\b)(?=(?:\d[ -])*\d\s+[A-Za-z])", "", t) if re.match(r"^\d(?:[ -]\d)+\s+[A-Za-z]", t) else t   # "1 2 3 4 Main Street"
++    return t if len(re.sub(r"[^A-Za-z0-9]", "", t)) >= 3 else ""
++
++
+ def haversine_m(lat1, lon1, lat2, lon2):
+     p1, p2 = math.radians(lat1), math.radians(lat2); dp = p2 - p1; dl = math.radians(lon2 - lon1)
+     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2

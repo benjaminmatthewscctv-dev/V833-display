@@ -56,6 +56,9 @@ int  places_is_fav(const char *place);
 int  places_fav_add(const char *place);/* 0 saved, 1 it already was one, -1 all NAV_PLACES slots are taken */
 void places_fav_remove(int i);
 void view_gps_stop(void);              /* stop the route */
+void view_gps_speak(void);             /* start (or end early) a spoken destination: the deck transcribes it and starts the route */
+void view_gps_speak_poll(void);        /* every UI tick: follows the take and shows what the deck heard */
+lv_obj_t *view_gps_speak_button(lv_obj_t *parent, int w, int h);   /* a SPEAK button whose label follows the take */
 void view_gps_search(void);            /* GPS view shown: open the destination box with the keyboard */
 int  gps_speed_mph(void);              /* view_gps.c: live speed from the chosen source, -1 when no fix */
 void view_hub_build_bimo(lv_obj_t *c); void view_hub_build_deck(lv_obj_t *c); void view_hub_build_studio(lv_obj_t *c);
@@ -73,6 +76,7 @@ int  cam_has_signal(cam_t *c);
 void cam_blit_fit(const uint32_t *src, int sw, int sh, uint32_t *dst, int dw, int dh);
 void ui_keyboard_attach(lv_obj_t *textarea);   /* on-screen keyboard for a textarea */
 int  ui_keyboard_shown(void);
+void ui_keyboard_hide(void);
 void ui_radar_test(void);
 void ui_snapshot(int rear);            /* camera frame -> /mnt/sd/bimo/snapshots */
 void cams_takeover_check(void);        /* view_cams.c: rear AV signal -> fullscreen rear */

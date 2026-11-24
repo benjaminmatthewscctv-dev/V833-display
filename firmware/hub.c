@@ -137,6 +137,8 @@ static void chat_push(const char *who, const char *text)     /* caller holds mx 
     chat_head = (chat_head + 1) % HUB_CHAT_N; if (chat_n < HUB_CHAT_N) chat_n++;
     chat_gen_v++;
 }
+static hub_heard_t heard; static uint32_t heard_gen_v = 0;
+uint32_t hub_heard(hub_heard_t *out) { pthread_mutex_lock(&mx); if (out) *out = heard; uint32_t g = heard_gen_v; pthread_mutex_unlock(&mx); return g; }
 int hub_chat_all(hub_chat_t *out, int max)
 {
     pthread_mutex_lock(&mx);
@@ -277,6 +279,9 @@ static void handle_line(node_t *n, char *line, int len)
         pending_tap[0] = json_int(&d, json_get(&d, 0, "x"), -1); pending_tap[1] = json_int(&d, json_get(&d, 0, "y"), -1); pending_tap[2] = json_int(&d, json_get(&d, 0, "ms"), 90);
     } else if (!strcmp(t, "ping")) {
         node_send(n, "{\"t\":\"pong\"}");
+    } else if (!strcmp(t, "tsim")) {           /* {"t":"tsim","s":"0,1,0,500,400;10,1,0,500,400;20,0,0,0,0"}: scripted touch reports (main.c touch_sim) */
+        char sc[1400]; json_str(&d, json_get(&d, 0, "s"), sc, sizeof sc);
+        extern void touch_sim(const char *); touch_sim(sc);
     } else if (!strcmp(t, "view")) {           /* remote view switch: {"t":"view","name":"radar"} */
         json_str(&d, json_get(&d, 0, "name"), pending_view, sizeof pending_view);
     } else if (!strcmp(t, "audio")) {          /* {"t":"audio","out":0|1|2}: 0 auto (jack), 1 speaker, 2 line-out (the car) */
@@ -303,6 +308,12 @@ static void handle_line(node_t *n, char *line, int len)
     } else if (!strcmp(t, "chat")) {           /* {"t":"chat","who":"owner|bimo","text":"..."}: the BIMO conversation */
         char who[8], text[240]; json_str(&d, json_get(&d, 0, "who"), who, sizeof who); json_str(&d, json_get(&d, 0, "text"), text, sizeof text);
         if (text[0]) chat_push(who[0] ? who : "bimo", text);
+    } else if (!strcmp(t, "heard")) {          /* {"t":"heard","for":"nav","ok":true,"text":"..","msg":".."}: a spoken destination, transcribed by the deck */
+        heard.ok = json_bool(&d, json_get(&d, 0, "ok"), 0);
+        json_str(&d, json_get(&d, 0, "for"), heard.what, sizeof heard.what);
+        json_str(&d, json_get(&d, 0, "text"), heard.text, sizeof heard.text);
+        json_str(&d, json_get(&d, 0, "msg"), heard.msg, sizeof heard.msg);
+        heard_gen_v++;
     } else if (!strcmp(t, "tone")) {           /* {"t":"tone","name":"notify"} */
         char nm[16]; json_str(&d, json_get(&d, 0, "name"), nm, sizeof nm);
         extern void audio_pattern(const char *);

@@ -91,6 +91,7 @@ static void chat_build(lv_obj_t *c, hubview_t *h)
 static void talk_refresh(hubview_t *h)
 {
     int st = voice_state();
+    if (voice_purpose()[0]) st = 0;                  /* a take for something else (a spoken destination): not BIMO's */
     lv_obj_t *lbl = lv_obj_get_child(h->talk_btn, 0);
     static int shown = -2;
     if (st == 2 || st == 3) { lv_obj_clear_flag(h->talk_bar, LV_OBJ_FLAG_HIDDEN); lv_bar_set_value(h->talk_bar, voice_level(), LV_ANIM_OFF); ui_mark_dirty(); }

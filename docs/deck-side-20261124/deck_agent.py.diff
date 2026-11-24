@@ -1,0 +1,36 @@
+--- a/deck_agent.py (deck, before)
++++ b/deck_agent.py (deck, 2026-11-24)
+@@ -250,6 +250,7 @@
+             c.settimeout(20)
+             f = c.makefile("rb"); hdr = f.readline().decode("utf-8", "replace").strip()
+             if not hdr.startswith("BMV1"): c.close(); return
++            nav_take = " for=nav" in hdr + " "                 # the display's SPEAK button: a destination read aloud, not a word for BIMO
+             pcm = bytearray()
+             while True:
+                 d = c.recv(8192)
+@@ -259,6 +260,14 @@
+             try: c.sendall(b"ok" + bytes([10]))
+             except OSError: pass
+             hub.log("voice: %.1f s from %s" % (len(pcm) / 32000.0, peer))
++            if nav_take:
++                if len(pcm) < 16000: hub.send({"t": "heard", "for": "nav", "ok": False, "text": "", "msg": "I heard nothing"}); return
++                req = urllib.request.Request(args.hub + "/nav/listen", data=bytes(pcm), headers={"Content-Type": "audio/pcm"}, method="POST")
++                with urllib.request.urlopen(req, timeout=100) as r: res = json.loads(r.read().decode() or "{}")
++                hub.send({"t": "heard", "for": "nav", "ok": bool(res.get("ok")), "text": str(res.get("dest") or res.get("heard") or "")[:90],
++                          "msg": str(res.get("message") or res.get("error") or "")[:130]})
++                hub.log("voice nav: heard %r -> %s" % (str(res.get("heard") or "")[:60], str(res.get("message") or res.get("error") or "")[:80]))
++                return
+             if len(pcm) < 16000: hub.send({"t": "chat", "who": "bimo", "text": "(I heard nothing)"}); return
+             req = urllib.request.Request(args.hub + "/bimo/listen?surface=display", data=bytes(pcm), headers={"Content-Type": "audio/pcm"}, method="POST")
+             with urllib.request.urlopen(req, timeout=200) as r: res = json.loads(r.read().decode() or "{}")
+@@ -267,7 +276,9 @@
+             hub.send({"t": "chat", "who": "bimo", "text": str(res.get("text") or res.get("error") or "(no answer)")[:230]})
+             hub.log("voice: %s" % (res.get("via") or res.get("error") or "answered"))
+         except Exception as e:  # noqa
+-            hub.send({"t": "chat", "who": "bimo", "text": "(voice failed: %s)" % str(e)[:80]}); hub.log("voice: %s" % e, "warn")
++            if "nav_take" in locals() and nav_take: hub.send({"t": "heard", "for": "nav", "ok": False, "text": "", "msg": "the deck could not do that: %s" % str(e)[:80]})
++            else: hub.send({"t": "chat", "who": "bimo", "text": "(voice failed: %s)" % str(e)[:80]})
++            hub.log("voice: %s" % e, "warn")
+         finally:
+             try: c.close()
+             except OSError: pass

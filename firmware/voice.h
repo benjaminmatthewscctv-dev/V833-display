@@ -7,6 +7,10 @@
 #define PORT_VOICE   5837
 #define VOICE_MAX_S  15
 int  voice_start(const char *deck_ip);     /* 0 ok, -1 busy / cannot start */
+int  voice_start_for(const char *deck_ip, const char *purpose);   /* purpose "nav": a spoken destination - the deck transcribes it and
+                                            * starts the route (header gains " for=nav"; answer = hub {"t":"heard","for":"nav",..}).
+                                            * An address is read with pauses, so the take ends after 1.8 s of silence, not 1.2. */
+const char *voice_purpose(void);           /* "" (BIMO) or the purpose of the current / last take */
 void voice_stop(void);                     /* finish the take now (the deck answers what it has) */
 int  voice_state(void);                    /* 0 idle, 1 connecting, 2 listening (no speech yet), 3 hearing speech, 4 sent, -1 error */
 int  voice_level(void);                    /* 0..100 microphone level while listening */

@@ -72,7 +72,7 @@ static lv_obj_t *section(lv_obj_t *p, const char *t)
 #define DEST_W 218                      /* six place buttons under NAVIGATE, 3 x 2 */
 #define DEST_H 152
 static lv_obj_t *pg_drive, *pg_places, *pg_status;
-static lv_obj_t *nv_head, *nv_line1, *nv_line2, *nv_speed, *nv_limit, *nv_stop;
+static lv_obj_t *nv_head, *nv_line1, *nv_line2, *nv_speed, *nv_limit, *nv_stop, *nv_speak;
 static lv_obj_t *dest_btn[6], *dest_cap[6], *dest_lbl[6];
 static int dest_rec[2] = { -1, -1 };    /* which lookups the two RECENT buttons show (the favourites above them are skipped) */
 enum { T_MIRROR, T_CAMS, T_RADAR, T_BIMO, T_DECKPC, T_STUDIO, T_SYSTEM, T_STATUS, T_N };
@@ -160,6 +160,9 @@ static void drive_build(lv_obj_t *c)
     lv_obj_align(nv_stop, LV_ALIGN_BOTTOM_RIGHT, -16, -16);
     lv_obj_add_event_cb(nv_stop, nav_stop_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(nv_stop, LV_OBJ_FLAG_HIDDEN);
+    nv_speak = view_gps_speak_button(nt, 230, 72);
+    lv_obj_set_style_radius(nv_speak, 8, 0); lv_obj_set_style_text_font(lv_obj_get_child(nv_speak, 0), F_LG, 0);
+    lv_obj_align(nv_speak, LV_ALIGN_BOTTOM_RIGHT, -16, -16);
 
     /* ---- places: FAVORITE x3, RECENT x2, PLACES ---- */
     for (int i = 0; i < 6; i++) {
@@ -213,6 +216,7 @@ static void drive_refresh(void)
     int stop_shown = !lv_obj_has_flag(nv_stop, LV_OBJ_FLAG_HIDDEN);
     if (nv.active != stop_shown) {
         if (nv.active) lv_obj_clear_flag(nv_stop, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(nv_stop, LV_OBJ_FLAG_HIDDEN);
+        if (nv.active) lv_obj_add_flag(nv_speak, LV_OBJ_FLAG_HIDDEN); else lv_obj_clear_flag(nv_speak, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_width(nv_line2, nv.active ? DL_W - 56 - 246 : DL_W - 56);     /* the line stops short of the button */
     }
     /* places */

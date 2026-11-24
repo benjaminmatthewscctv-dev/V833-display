@@ -1,0 +1,26 @@
+--- a/cyberdeck.py (deck, before)
++++ b/cyberdeck.py (deck, 2026-11-24)
+@@ -30,6 +30,7 @@
+     _pi_tools = None
+ from core import State
+ from stats import StatsFeed
++from nav import spoken_destination
+ from nav import Nav, GevClient, DECK_TOOLS, gev_tool_specs, GEV_LAYERS, GEV_STYLES, GEV_MAPS
+ import screen
+ from bimo import Bimo
+@@ -2215,6 +2216,15 @@
+                     if not heard: return self._json(200, {"ok": False, "heard": "", "error": "I could not make out any words"})
+                     r = deck.bimo.converse(heard, speak=True, surface=surface, mind=lambda t: deck.voice.ask(t), say=deck.voice.say)
+                     return self._json(200, {"heard": heard, **r})
++                if self.path.startswith("/nav/listen"):                        # a destination read aloud: raw S16LE 16 kHz mono PCM (the BIMO display's SPEAK button, deck_agent.py)
++                    if not self._local_or_token(): return self._json(401, {"error": "navigation by voice is local to the deck (or X-Deck-Token)"})
++                    heard = deck.voice.transcribe(raw, 16000); deck.state.set("voice.status", "idle")
++                    dest = spoken_destination(heard)
++                    if not dest:
++                        why = str(deck.state.get("voice.error") or "") if not heard else ""
++                        return self._json(200, {"ok": False, "heard": heard, "dest": "", "message": ("I could not hear that (%s)" % why[:60]) if why else "I could not make out an address"})
++                    msg = deck.nav.go(dest); deck.say_nav(msg)
++                    return self._json(200, {"ok": bool(deck.state.get("nav.active", False)), "heard": heard, "dest": dest, "message": msg})
+                 try: body = json.loads(raw or b"{}")
+                 except ValueError: body = {}
+                 if not isinstance(body, dict): body = {}

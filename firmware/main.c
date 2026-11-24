@@ -446,7 +446,8 @@ static void gt_cfg_init(void)
         if (fd >= 0) { write(fd, g_gtcfg, GT_CFG_LEN); close(fd); sync(); blog("touch: factory config saved to " GT_CFG_BAK); }
     }
 }
-/* hi=1: lower the touch/leave thresholds to ~60 % of factory (clamped); hi=0: factory values */
+/* hi=1: lower the touch/leave thresholds to ~60 % of factory (clamped); hi=2: ~42 % (the lightest touch: a brush of the
+ * finger registers; checked for phantom touches with nobody at the panel before it was offered); hi=0: factory values */
 int touch_set_sensitivity(int hi)
 {
     if (!g_gtcfg_ok) return -1;
@@ -459,24 +460,31 @@ int touch_set_sensitivity(int hi)
     /* factory: 20 ms scan (0x8056=0x0f), first-touch filter 3 frames (0x8050 bits 7:6),
      * low-power after 3 s (0x8055). Together a tap had to last >60 ms to be reported at
      * all, and the first tap after idle hit the slow low-power scan. High profile:
-     * 5 ms scan, no first-touch filter, low-power only after 15 s idle. */
+     * 10 ms scan, no first-touch filter, low-power only after 15 s idle. */
     int filt = fac[0x8050 - GT_CFG_BASE], rate = fac[0x8056 - GT_CFG_BASE], lp = fac[0x8055 - GT_CFG_BASE];
     if (hi) {
-        tl = tl * 6 / 10; ll = ll * 6 / 10; if (tl < 8) tl = 8; if (ll < 5) ll = 5; if (ll >= tl) ll = tl - 2;
+        int pc = hi >= 2 ? 42 : 60;
+        tl = tl * pc / 100; ll = ll * pc / 100; if (tl < 8) tl = 8; if (ll < 5) ll = 5; if (ll >= tl) ll = tl - 2;
         filt = (filt & 0x3f) > 4 ? 4 : (filt & 0x3f);     /* first-touch filter 0, normal filter <= 4 */
-        rate = 0x00; lp = 0x0f;
+        rate = 0x05; lp = 0x0f;                           /* 10 ms scan (was 5): the report register is polled, and a scan whose
+                                                             * result finds the last report unread is dropped - at 5 ms that was half of them,
+                                                             * the "no fingers" report included (see touch_thread) */
     }
     const uint8_t *cur = g_gtcfg;                       /* what the chip holds now */
     if (gt_cfg_valid(cur) && !memcmp(cur + 1, fac + 1, 4) &&
         cur[0x8053 - GT_CFG_BASE] == tl && cur[0x8054 - GT_CFG_BASE] == ll && cur[0x8050 - GT_CFG_BASE] == filt &&
-        cur[0x8056 - GT_CFG_BASE] == rate && cur[0x8055 - GT_CFG_BASE] == lp) { blog("touch: sensitivity already %s", hi ? "high" : "normal"); return 0; }
+        cur[0x8056 - GT_CFG_BASE] == rate && cur[0x8055 - GT_CFG_BASE] == lp) { blog("touch: sensitivity already %s (touch_level %d leave_level %d)", hi >= 2 ? "max" : hi ? "high" : "normal", tl, ll); return 0; }
+    /* the chip's own flash holds the profile across power cycles: say what differed, so a rewrite on every boot shows up */
+    blog("touch: chip has touch %d leave %d filter 0x%02x scan 0x%02x lowpower %d res %dx%d, want %d %d 0x%02x 0x%02x %d",
+         cur[0x8053 - GT_CFG_BASE], cur[0x8054 - GT_CFG_BASE], cur[0x8050 - GT_CFG_BASE], cur[0x8056 - GT_CFG_BASE], cur[0x8055 - GT_CFG_BASE],
+         cur[1] | (cur[2] << 8), cur[3] | (cur[4] << 8), tl, ll, filt, rate, lp);
     c[0x8053 - GT_CFG_BASE] = (uint8_t)tl; c[0x8054 - GT_CFG_BASE] = (uint8_t)ll;
     c[0x8050 - GT_CFG_BASE] = (uint8_t)filt; c[0x8056 - GT_CFG_BASE] = (uint8_t)rate; c[0x8055 - GT_CFG_BASE] = (uint8_t)lp;
     int r = gt_cfg_write(c);
     if (r == -3) {                                      /* chip kept the old config: bump the version byte and retry */
         c[0] = (uint8_t)(c[0] + 1); r = gt_cfg_write(c);
     }
-    if (r == 0) { memcpy(g_gtcfg, c, sizeof c); blog("touch: sensitivity %s (touch_level %d leave_level %d filter 0x%02x scan %d ms lowpower %d s ver 0x%02x)", hi ? "HIGH" : "normal", tl, ll, filt, 5 + (rate & 0xf), lp, c[0]); }
+    if (r == 0) { memcpy(g_gtcfg, c, sizeof c); blog("touch: sensitivity %s (touch_level %d leave_level %d filter 0x%02x scan %d ms lowpower %d s ver 0x%02x)", hi >= 2 ? "MAX" : hi ? "HIGH" : "normal", tl, ll, filt, 5 + (rate & 0xf), lp, c[0]); }
     else blog("touch: sensitivity write failed (%d)", r);
     return r;
 }
@@ -496,8 +504,17 @@ static void gt911_init(void)
     uint8_t id[4] = {0};
     if (gt_rd(0x8140, id, 4) < 0) { g_gtaddr = 0x5d; (void)gt_rd(0x8140, id, 4); }
     blog("touch: GT9xx id %c%c%c%c @0x%02x", id[0], id[1], id[2], id[3], g_gtaddr);
+    {   /* what one poll costs on this bus (the poll rate while a finger is down is chosen from it) */
+        struct timespec a, z; uint8_t t[18]; clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int i = 0; i < 8; i++) gt_rd(0x814E, t, 1);
+        clock_gettime(CLOCK_MONOTONIC, &z); long us1 = ((z.tv_sec - a.tv_sec) * 1000000L + (z.tv_nsec - a.tv_nsec) / 1000) / 8;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int i = 0; i < 8; i++) gt_rd(0x814F, t, 16);
+        clock_gettime(CLOCK_MONOTONIC, &z); long us16 = ((z.tv_sec - a.tv_sec) * 1000000L + (z.tv_nsec - a.tv_nsec) / 1000) / 8;
+        blog("touch: i2c read of 1 byte %ld us, of 16 bytes %ld us", us1, us16);
+    }
     gt_cfg_init();
-    if (g_cfg.touch_hi_sens) touch_set_sensitivity(1);
+    if (g_cfg.touch_hi_sens) touch_set_sensitivity(g_cfg.touch_hi_sens);
     pthread_t th; pthread_create(&th, NULL, touch_thread, NULL); pthread_detach(th);
 }
 /* synthetic tap (hub {"t":"tap","x":..,"y":..}) for remote control / latency tests */
@@ -519,9 +536,45 @@ void touch_inject(int x, int y, int ms)
 /* GT911 poll thread: 100 Hz while the panel is in use (and for 2 s after the last report), 40 Hz otherwise,
  * independent of the UI loop so a slow I2C transaction (the bus is shared with the camera decoder) never stalls LVGL.
  * A touch that starts between two idle polls is not lost: the controller holds its report until it is read, and
- * the press edge is latched here. Release = explicit np=0 report OR no report for 90 ms while pressed.
- * g_touch_evt + ui_wake() tell the UI loop to start reading the pointer again (it stops while nothing touches). */
+ * the press edge is latched here.
+ * g_touch_evt + ui_wake() tell the UI loop to start reading the pointer again (it stops while nothing touches).
+ *
+ * When a touch ends (1.4.2, from the display's own logs: 13 of 100 touches were cut in two):
+ *  - this chip goes quiet for ~110-130 ms shortly after a touch-down in about one touch in eight, then carries on at
+ *    the same coordinates. The old rule "no report for 90 ms = released" ended the touch there and the next report
+ *    started a second one: a letter typed twice, SHIFT / 1# toggled on and straight back off ("it did not register"),
+ *    a second tap landing on whatever the new view put under the finger. The quiet time allowed is now REL_GAP_MS.
+ *  - a "no fingers" report is not believed for REL_BOUNCE_MS: a light finger hovers around the chip's threshold and
+ *    drops out for a scan or two. If the touch is back near the same spot within that time it is the same touch.
+ *  - half of the "no fingers" reports never reach us (the report register is polled, and clearing it after a read
+ *    can wipe a report that arrived in between): those touches end by REL_GAP_MS, the others ~REL_BOUNCE_MS after
+ *    the finger lifts.
+ *  - two points are read, not one: a second finger coming down while the first is still on the glass (two thumbs on
+ *    the keyboard) is a new press at once; before, it was ignored until the first finger lifted. */
+#define REL_GAP_MS     170
+#define REL_BOUNCE_MS   45
+#define SAME_SPOT       70      /* raw units (~70 px): nearer than this is the same finger */
+#define TOUCH_LOG_MAX  400      /* per boot: one line per touch in the log, so "it did not take my press" can be looked up */
+static void raw_to_ui(int rx, int ry, int *lx, int *ly);
 static volatile int g_touch_evt = 0;
+/* scripted chip reports (hub {"t":"tsim","s":"ms,fingers,id,x,y;..."}): played through the same code as the chip's own
+ * reports, so the rules for when a touch ends can be checked in the emulator and on the display without a finger.
+ * One entry = one report at that many ms after the script starts; fingers 0 = the "no fingers" report; raw coordinates. */
+#define TSIM_MAX 96
+static struct { uint16_t t, x, y; uint8_t np, id; } g_sim[TSIM_MAX];
+static volatile int g_sim_n = 0; static int g_sim_i = 0; static uint32_t g_sim_t0 = 0;
+void touch_sim(const char *s)
+{
+    int n = 0; g_sim_n = 0;
+    while (s && *s && n < TSIM_MAX) {
+        int t, np, id, x, y, used = 0;
+        if (sscanf(s, "%d,%d,%d,%d,%d%n", &t, &np, &id, &x, &y, &used) < 5) break;
+        g_sim[n].t = (uint16_t)t; g_sim[n].np = (uint8_t)np; g_sim[n].id = (uint8_t)id; g_sim[n].x = (uint16_t)x; g_sim[n].y = (uint16_t)y; n++;
+        s += used; if (*s == ';') s++;
+    }
+    g_sim_i = 0; g_sim_t0 = tick_ms(); g_sim_n = n;
+    blog("touch: script of %d reports", n);
+}
 static volatile int g_i2c_slow = 0;
 static volatile uint32_t g_press_seq = 0; static volatile int g_press_x = 0, g_press_y = 0;
 uint32_t touch_press_seq(int *rx, int *ry) { if (rx) *rx = g_press_x; if (ry) *ry = g_press_y; return g_press_seq; }
@@ -530,7 +583,18 @@ static void *touch_thread(void *a)
 {
     (void)a;
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -12);  /* touch sampling beats everything */
-    uint32_t last_report = 0; int timeouts = 0; int releases = 0;
+    uint32_t last_report = 0;
+    unsigned known = 0; int cur_id = -1;                /* track ids on the glass at the last report; the one being followed */
+    uint32_t rel_at = 0;                                 /* a "no fingers" report came at this time and is not believed yet */
+    uint32_t t_down = 0, max_gap = 0, last_end = 0; int n_rep = 0, sz_min = 0, sz_max = 0, bridged = 0, bounced = 0, n_touch = 0, x0 = 0, y0 = 0;
+    #define TOUCH_BEGIN(X, Y, S) do { g_press_x = (X); g_press_y = (Y); g_press_seq++; g_touch_evt = 1; ui_wake(); \
+        t_down = now; max_gap = 0; n_rep = 0; sz_min = sz_max = (S); bridged = bounced = 0; x0 = (X); y0 = (Y); } while (0)
+    #define TOUCH_END(WHY) do { g_tpress = 0; g_touch_evt = 1; ui_wake(); rel_at = 0; known = 0; cur_id = -1; \
+        if (++n_touch <= TOUCH_LOG_MAX) { int ux, uy; raw_to_ui(x0, y0, &ux, &uy); \
+            blog("touch: #%d %u ms at %d,%d (raw %d,%d -> %d,%d) %d reports, longest gap %u ms, size %d..%d, %s%s%s, %u ms after the last", \
+                 n_touch, last_report - t_down, ux, uy, x0, y0, g_tx, g_ty, n_rep, max_gap, sz_min, sz_max, WHY, \
+                 bridged ? ", quiet spell bridged" : "", bounced ? ", dropout bridged" : "", last_end ? t_down - last_end : 0); } \
+        last_end = last_report; } while (0)
     for (;;) {
         if (g_inj_x >= 0) {                      /* synthetic tap: behaves exactly like chip reports */
             if (tick_ms() < g_inj_until) {
@@ -540,42 +604,72 @@ static void *touch_thread(void *a)
             } else { g_inj_x = -1; g_tpress = 0; g_touch_evt = 1; ui_wake(); }
             usleep(10000); continue;
         }
-        uint8_t b[10] = {0};
+        uint8_t b[18] = {0};                     /* status + two points of 8 bytes (id, x, y, size, reserved) */
         uint32_t t0 = tick_ms();
-        int rc = gt_rd_l(0x814E, b, 10);
+        int rc, sim = g_sim_n > 0;
+        if (sim) {                               /* a scripted report in place of the chip's */
+            uint32_t el = tick_ms() - g_sim_t0; rc = 0;
+            if (g_sim_i < g_sim_n && el >= g_sim[g_sim_i].t) {
+                int np = g_sim[g_sim_i].np; b[0] = (uint8_t)(0x80 | np);
+                for (int i = 0; i < np && i < 2 && g_sim_i < g_sim_n; i++, g_sim_i++) {      /* fingers > 1: the next entry is the second point */
+                    uint8_t *p = &b[1 + i * 8]; p[0] = g_sim[g_sim_i].id; p[1] = g_sim[g_sim_i].x & 0xff; p[2] = g_sim[g_sim_i].x >> 8;
+                    p[3] = g_sim[g_sim_i].y & 0xff; p[4] = g_sim[g_sim_i].y >> 8; p[5] = 20;
+                }
+                if (!np) g_sim_i++;
+            } else if (g_sim_i >= g_sim_n && !g_tpress) g_sim_n = 0;
+        } else {
+        rc = gt_rd_l(0x814E, b, 1);              /* the status byte alone: cheap enough to ask every 3 ms while a finger is down */
+        if (rc >= 0 && (b[0] & 0x80) && (b[0] & 0x0f)) rc = gt_rd_l(0x814F, b + 1, (b[0] & 0x0f) > 1 ? 16 : 8);
+        }
         uint32_t dt = tick_ms() - t0;
         if (dt > 40 && ++g_i2c_slow <= 10) blog("touch: slow i2c read %u ms (#%d)", dt, g_i2c_slow);
         if (rc >= 0) {
-            uint8_t st = b[0];
+            uint8_t st = b[0]; uint32_t now = tick_ms();
             if (st & 0x80) {
-                int np = st & 0x0f;
+                int np = st & 0x0f; if (np > 2) np = 2;
+                if (!sim) { uint8_t z = 0; gt_wr_l(0x814E, &z, 1); }
                 if (np > 0) {
-                    uint8_t *p = &b[1]; g_tx = p[1] | (p[2] << 8); g_ty = p[3] | (p[4] << 8);
-                    if (!g_tpress) { g_press_x = g_tx; g_press_y = g_ty; g_press_seq++; g_touch_evt = 1; ui_wake(); }   /* latch the edge */
-                    g_tpress = 1; last_report = tick_ms();
+                    int id[2], px[2], py[2], ps[2]; unsigned here = 0; int fresh = -1, same = -1;
+                    for (int i = 0; i < np; i++) {
+                        uint8_t *p = &b[1 + i * 8];
+                        id[i] = p[0] & 0x0f; px[i] = p[1] | (p[2] << 8); py[i] = p[3] | (p[4] << 8); ps[i] = p[5] | (p[6] << 8);
+                        here |= 1u << id[i];
+                        if (!(known & (1u << id[i]))) fresh = i;      /* a finger that was not on the glass at the last report */
+                        if (id[i] == cur_id) same = i;
+                    }
+                    known = here;
+                    int k = fresh >= 0 ? fresh : same;                /* follow the newest finger; else the one already followed */
+                    if (k >= 0) {
+                        int dx = px[k] - g_tx, dy = py[k] - g_ty, near = dx * dx + dy * dy <= SAME_SPOT * SAME_SPOT;
+                        uint32_t gap = now - last_report;
+                        if (!g_tpress) { g_tx = px[k]; g_ty = py[k]; TOUCH_BEGIN(px[k], py[k], ps[k]); }
+                        else if (near && (fresh < 0 || rel_at)) {     /* the same touch going on: after a quiet spell, or back after a dropout */
+                            if (rel_at) bounced = 1; else if (gap > 90) bridged = 1;
+                        }
+                        else if (fresh >= 0 || rel_at || gap > 60) {  /* another finger, or the same one somewhere else after a break: a new press */
+                            TOUCH_END(fresh >= 0 && !rel_at ? "another finger came down" : "lifted and came down elsewhere");
+                            known = here; g_tx = px[k]; g_ty = py[k]; TOUCH_BEGIN(px[k], py[k], ps[k]);
+                        }
+                        if (n_rep > 0 && gap > max_gap) max_gap = gap;
+                        cur_id = id[k]; g_tx = px[k]; g_ty = py[k]; g_tpress = 1; rel_at = 0; last_report = now; n_rep++;
+                        if (ps[k] < sz_min) sz_min = ps[k]; if (ps[k] > sz_max) sz_max = ps[k];
+                    } else if (g_tpress && !rel_at) rel_at = now;     /* the followed finger lifted; the ones still down had their press */
                 }
-                else { if (g_tpress && ++releases <= 10) blog("touch: release report"); if (g_tpress) { g_touch_evt = 1; ui_wake(); } g_tpress = 0; }
-                { uint8_t z = 0; gt_wr_l(0x814E, &z, 1); }
-            } else if (g_tpress && tick_ms() - last_report > 90) {   /* this panel never sends np=0: the timeout IS the release (reports come every ~10 ms) */
-                g_tpress = 0; g_touch_evt = 1; ui_wake();
-                if (++timeouts <= 10) blog("touch: release by timeout (#%d)", timeouts);
+                else { known = 0; if (g_tpress && !rel_at) rel_at = now; }
+            }
+            if (g_tpress) {
+                if (rel_at && now - rel_at >= REL_BOUNCE_MS) TOUCH_END("lift reported");
+                else if (!rel_at && now - last_report > REL_GAP_MS) TOUCH_END("no reports");
             }
         } else if (++g_i2c_err == 1 || g_i2c_err % 500 == 0) blog("touch: i2c read error %d (count %d)", errno, g_i2c_err);
-        usleep(g_tpress || tick_ms() - last_report < 2000 ? 10000 : 25000);
+        /* a finger on the glass (or just off it): every 3 ms, so each 10 ms scan finds its last report read and the lift
+         * report is not dropped; 100 Hz for 2 s after; 40 Hz when nothing touches */
+        { uint32_t q = tick_ms() - last_report; usleep(g_tpress || q < 300 || sim ? 3000 : q < 2000 ? 10000 : 25000); }
     }
     return NULL;
 }
-static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
+static void raw_to_ui(int rx, int ry, int *lxp, int *lyp)
 {
-    (void)indev;
-    /* every press edge latched by the touch thread is delivered as at least one
-     * PRESSED sample followed by RELEASED, so a tap shorter than one LVGL loop
-     * (which can be 50-90 ms while camera panes redraw) can no longer be missed */
-    static uint32_t seen_seq = 0; static int pending_release = 0, synth_x = 0, synth_y = 0;
-    int rx, ry, down;
-    if (pending_release) { pending_release = 0; rx = synth_x; ry = synth_y; down = g_tpress; if (!down) { /* fallthrough reports release */ } }
-    else if (g_press_seq != seen_seq) { seen_seq = g_press_seq; rx = g_press_x; ry = g_press_y; down = 1; synth_x = rx; synth_y = ry; pending_release = 1; }
-    else { rx = g_tx; ry = g_ty; down = g_tpress; }
     int lx, ly;
     if (g_cfg.tcal_valid) {
         const float *t = g_cfg.tcal;
@@ -584,13 +678,29 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
     } else { lx = rx; ly = (ry * LH) / 715; }
     if (lx < 0) lx = 0; if (lx >= LW) lx = LW - 1;
     if (ly < 0) ly = 0; if (ly >= LH) ly = LH - 1;
+    *lxp = lx; *lyp = ly;
+}
+static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    /* every press edge latched by the touch thread is delivered as at least one
+     * PRESSED sample followed by RELEASED, so a tap shorter than one LVGL loop
+     * (which can be 50-90 ms while camera panes redraw) can no longer be missed.
+     * A new touch that begins while LVGL still holds the last one (two thumbs, or a quick second tap) is given as
+     * RELEASED and then PRESSED in the same read, so both count as taps of their own. */
+    static uint32_t seen_seq = 0; static int pending_release = 0, synth_x = 0, synth_y = 0, lv_down = 0;
+    int rx, ry, down;
+    if (g_press_seq != seen_seq && lv_down) { rx = synth_x; ry = synth_y; down = 0; pending_release = 0; data->continue_reading = true; }
+    else if (g_press_seq != seen_seq) { seen_seq = g_press_seq; rx = g_press_x; ry = g_press_y; down = 1; synth_x = rx; synth_y = ry; pending_release = 1; }
+    else if (pending_release) { pending_release = 0; rx = synth_x; ry = synth_y; down = g_tpress; }
+    else { rx = g_tx; ry = g_ty; down = g_tpress; if (down) { synth_x = rx; synth_y = ry; } }
+    lv_down = down;
+    int lx, ly; raw_to_ui(rx, ry, &lx, &ly);
     if (g_cal_mode) { data->point.x = lx; data->point.y = ly; data->state = LV_INDEV_STATE_RELEASED; return; }
     static int was_down = 0;
     if (down && !was_down) {
         g_presses++; g_last_x = lx; g_last_y = ly;
-        if (g_presses <= 20) blog("touch: press #%d at %d,%d (raw %d,%d)", g_presses, lx, ly, rx, ry);
     }
-    if (!down && was_down && g_presses <= 20) blog("touch: click done at %d,%d", lx, ly);
     if (down) { g_last_x = lx; g_last_y = ly; }
     was_down = down;
     data->point.x = lx; data->point.y = ly;
@@ -655,6 +765,7 @@ int main(int argc, char **argv)
     lv_indev_t *in = lv_indev_create();
     lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(in, touch_read);
+    lv_indev_set_scroll_limit(in, 24);      /* was 10 px: a tap that slid a few pixels on a list was taken for a scroll and its click dropped */
 
     /* both cameras start in standby; ui.c (ui_set_cam_pause_for_view) turns them on for the CAMS view, a snapshot,
      * or the rear signal watch */
