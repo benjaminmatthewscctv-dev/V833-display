@@ -141,7 +141,7 @@ try:
     res['idle_deck_node'] = measure(32, 'idle on DECK, one hub node connected')
     # touch path (injected taps through the touch thread and LVGL's pointer): rail buttons, each after the pointer timer has paused
     taps = []
-    # the rail has five buttons sharing its height (1.3.0): HOME 58..184, MAP ..316, MIRROR, CAMS, RADAR ..714 with the top bar shown
+    # the rail has five buttons sharing its height (1.3.0): HOME 58..184, MAP ..316, DISPATCH (MIRROR until 1.5.0), CAMS, RADAR ..714 with the top bar shown
     for name, y in (('RADAR', 651), ('DECK', 100), ('GPS', 253), ('DECK', 100)):
         time.sleep(1.2)
         mark = len(log()); t0 = time.time(); hub.tap(76, y)

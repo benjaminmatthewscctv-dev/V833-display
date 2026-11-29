@@ -134,8 +134,8 @@ try:
     # PLACES > NEW DESTINATION -> the map with the keyboard up
     x, y = place(5); tap(x, y); time.sleep(0.8)
     res['new_dest_opens_map'] = tap_view(CX + 1424 - 150 - 12 - 145, CY + 36, 'GPS'); time.sleep(0.8); shot('search')
-    # rail: MIRROR (from the full-screen map), CAMS, RADAR
-    res['rail_MIRROR'] = tap_view(76, rail_y(2, True), 'MIRROR')
+    # rail: DISPATCH (from the full-screen map; MIRROR's place until 1.5.0, see dispatch_ui.py), CAMS, RADAR
+    res['rail_DISPATCH'] = tap_view(76, rail_y(2, True), 'DISPATCH')
     res['rail_CAMS'] = tap_view(76, rail_y(3), 'CAMS'); time.sleep(0.6); shot('cams', full=True)
     # FRONT CAM switch in CAMS -> front_cam=0 in the config, the CAMS tile on HOME says so
     tap(CX + 1241, CY + 607); time.sleep(1.2); res['front_cam_conf'] = conf('front_cam'); shot('cams_front_off', full=True)

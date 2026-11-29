@@ -101,20 +101,7 @@ static void show_page(lv_obj_t *pg)
     for (int i = 0; i < 3; i++) if (all[i]) { if (all[i] == pg) lv_obj_clear_flag(all[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(all[i], LV_OBJ_FLAG_HIDDEN); }
     if (pg == pg_places) places_refresh();
 }
-/* a drive target: a button that reacts to touch-down. Pressed, it keeps its own colours (lighter panel, accent border)
- * so the coloured icon and the status lines stay readable under the finger. */
-static lv_obj_t *target(lv_obj_t *p, int x, int y, int w, int h, const char *name, lv_color_t accent, lv_event_cb_t cb, void *ud)
-{
-    lv_obj_t *b = ui_button(p, name, w, h, accent);
-    lv_obj_set_pos(b, x, y);
-    lv_obj_set_style_radius(b, 10, 0);
-    lv_obj_set_style_bg_color(b, C_PANEL, 0);
-    lv_obj_set_style_bg_color(b, C_LINE2, LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(b, accent, LV_STATE_PRESSED); lv_obj_set_style_border_width(b, 3, LV_STATE_PRESSED);
-    lv_obj_set_style_text_color(b, C_FG, LV_STATE_PRESSED);
-    lv_obj_add_event_cb(b, cb, LV_EVENT_PRESSED, ud);
-    return b;
-}
+#define target ui_target                 /* a drive target, a button that reacts to touch-down: in ui.c since the DISPATCH view's rows are targets too */
 static void go_place(const char *place) { if (view_gps_go(place) == 0) ui_show_view(V_GPS); }
 static void nav_tile_cb(lv_event_t *e) { (void)e; ui_show_view(V_GPS); ui_tap_done(); }
 static void nav_stop_cb(lv_event_t *e) { (void)e; view_gps_stop(); }

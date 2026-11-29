@@ -23,12 +23,16 @@
  *   {"t":"nav","active":true,"status":"driving","dest":"...","step":"Turn right onto ...","dist":"0.4 mi",
  *    "remaining":"12 mi","eta":"18:40","where":"..."}                              (driving directions)
  *   {"t":"chat","who":"owner|bimo","text":"..."}                         (a line of the BIMO conversation, see view_hub.c)
+ *   {"t":"tasks","brain":"home|local|claude","online":1,"n":7,"items":[{"id":"t-1a2b3c","s":"wait|run|ask|done|fail|stop",
+ *    "x":"the request","m":"latest status or the result"}]}                (the dispatcher's requests, newest first: view_dispatch.c)
  *   {"t":"ping"}
  *  display -> node
  *   {"t":"hello","name":"BIMO-DISPLAY","ver":"..."}
  *   {"t":"ctrl","id":"rec","v":1}
  *   {"t":"cmd","id":"nav_go","text":"123 Main St"}                           (a control with text)
  *   {"t":"cmd","id":"bimo_chat","text":"..."}                               (the owner talking to BIMO from the display)
+ *   {"t":"cmd","id":"dispatch_new","text":"text the other radio that I am late"}   (a new request for the dispatcher)
+ *   {"t":"cmd","id":"dispatch_act","text":"approve|deny|cancel t-1a2b3c"}          (the answer to an "ask", or stop a request)
  *   {"t":"pong"}
  */
 #ifndef BIMO_HUB_H
@@ -104,6 +108,16 @@ typedef struct { char name[48]; int limit, mph, over, n; road_item_t it[HUB_ROAD
 void hub_road(road_t *out);
 uint32_t hub_road_gen(void);
 
+/* the dispatcher's requests as the deck node reports them (deck_agent.py), newest first: view_dispatch.c shows five.
+ * s = wait | run | ask (it wants an APPROVE / DENY) | done | fail | stop; x = the request, m = its latest status or result.
+ * brain = who is doing the thinking ("home" PC model, "local" = the deck's own model, "claude", ""), online = the home
+ * dispatcher is reachable, total = how many requests the deck holds (n in the message). */
+#define HUB_TASKS_N 6
+typedef struct { char id[12], s[8], x[64], m[120]; } hub_task_t;
+typedef struct { char brain[12]; int online, total, n; hub_task_t it[HUB_TASKS_N]; uint32_t ms; } hub_tasks_t;
+void hub_tasks(hub_tasks_t *out);
+uint32_t hub_tasks_gen(void);                          /* moves with each tasks message; 0 = none has ever arrived */
+
 /* one position source (a node can publish several: the deck publishes its receivers, the phone its fused fix) */
 #define HUB_MAX_GPS 6
 typedef struct {
@@ -119,7 +133,7 @@ typedef struct {
 void hub_init(void);
 int  hub_clients(hub_client_t *out, int max);          /* snapshot; returns count */
 int  hub_client_get(int id, hub_client_t *out);        /* 0 ok, -1 gone */
-int  hub_client_by_role(const char *role, hub_client_t *out);
+int  hub_client_by_role(const char *role, hub_client_t *out);   /* 0 = there is one (out may be NULL: just asking) */
 void hub_send_ctrl(int id, const char *ctrl_id, int v);
 void hub_send_json(int id, const char *json_line);     /* raw line to one node (-1 = all) */
 void hub_radar(radar_t *out);
@@ -137,7 +151,7 @@ uint32_t hub_nav_gen(void);
 void hub_send_cmd(int id, const char *ctrl_id, const char *text);   /* {"t":"cmd",...} to one node */
 int  hub_chat_all(hub_chat_t *out, int max);                        /* the conversation, oldest first; returns count */
 uint32_t hub_chat_gen(void);
-typedef struct { int ok; char what[12]; char text[96]; char msg[140]; } hub_heard_t;   /* the deck's answer to a spoken take that was "for" something */
+typedef struct { int ok; char what[12]; char text[256]; char msg[140]; } hub_heard_t;   /* the deck's answer to a spoken take that was "for" something */
 uint32_t hub_heard(hub_heard_t *out);                                  /* a counter that moves with each answer (0 = none yet) */
 void hub_chat_local(const char *who, const char *text);              /* add a line from the display itself (echo of what was typed) */
 

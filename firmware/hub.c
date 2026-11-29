@@ -129,6 +129,9 @@ static void node_log(node_t *n, const char *lvl, const char *msg)
 static road_t road; static uint32_t road_gen_v = 0;
 void hub_road(road_t *out) { pthread_mutex_lock(&mx); *out = road; pthread_mutex_unlock(&mx); }
 uint32_t hub_road_gen(void) { return road_gen_v; }
+static hub_tasks_t tasks; static uint32_t tasks_gen_v = 0;
+void hub_tasks(hub_tasks_t *out) { pthread_mutex_lock(&mx); *out = tasks; pthread_mutex_unlock(&mx); }
+uint32_t hub_tasks_gen(void) { return tasks_gen_v; }
 static hub_chat_t chat[HUB_CHAT_N]; static int chat_n = 0, chat_head = 0; static uint32_t chat_gen_v = 0;
 static void chat_push(const char *who, const char *text)     /* caller holds mx */
 {
@@ -305,6 +308,25 @@ static void handle_line(node_t *n, char *line, int len)
             }
         }
         road.ms = tick_ms(); road_gen_v++;
+    } else if (!strcmp(t, "tasks")) {          /* the dispatcher's requests, newest first (see hub.h) */
+        memset(&tasks, 0, sizeof tasks);
+        json_str(&d, json_get(&d, 0, "brain"), tasks.brain, sizeof tasks.brain);
+        tasks.online = json_bool(&d, json_get(&d, 0, "online"), 0);
+        tasks.total = json_int(&d, json_get(&d, 0, "n"), 0);
+        int arr = json_get(&d, 0, "items");
+        if (arr >= 0 && d.tok[arr].type == JT_ARR) {
+            int cnt = d.tok[arr].size, k = arr + 1;
+            for (int i = 0; i < cnt && tasks.n < HUB_TASKS_N; i++) {
+                hub_task_t *it = &tasks.it[tasks.n];
+                json_str(&d, json_get(&d, k, "id"), it->id, sizeof it->id);
+                json_str(&d, json_get(&d, k, "s"), it->s, sizeof it->s);
+                json_str(&d, json_get(&d, k, "x"), it->x, sizeof it->x);
+                json_str(&d, json_get(&d, k, "m"), it->m, sizeof it->m);
+                if (it->id[0]) tasks.n++;                  /* an item without an id is not kept (readers stop at n) */
+                k = json_skip(&d, k);
+            }
+        }
+        tasks.ms = tick_ms(); if (!++tasks_gen_v) tasks_gen_v = 1;
     } else if (!strcmp(t, "chat")) {           /* {"t":"chat","who":"owner|bimo","text":"..."}: the BIMO conversation */
         char who[8], text[240]; json_str(&d, json_get(&d, 0, "who"), who, sizeof who); json_str(&d, json_get(&d, 0, "text"), text, sizeof text);
         if (text[0]) chat_push(who[0] ? who : "bimo", text);
@@ -425,7 +447,7 @@ int hub_client_by_role(const char *role, hub_client_t *out)
 {
     int rc = -1;
     pthread_mutex_lock(&mx);
-    for (int i = 0; i < HUB_MAX_CLIENTS; i++) if (nodes[i].used && !strcmp(nodes[i].c.role, role)) { *out = nodes[i].c; rc = 0; break; }
+    for (int i = 0; i < HUB_MAX_CLIENTS; i++) if (nodes[i].used && !strcmp(nodes[i].c.role, role)) { if (out) *out = nodes[i].c; rc = 0; break; }
     pthread_mutex_unlock(&mx);
     return rc;
 }
@@ -454,7 +476,7 @@ void hub_nav(nav_t *out) { pthread_mutex_lock(&mx); *out = nav; pthread_mutex_un
 uint32_t hub_nav_gen(void) { return nav_gen; }
 void hub_send_cmd(int id, const char *ctrl_id, const char *text)
 {
-    char j[256]; int o = snprintf(j, sizeof j, "{\"t\":\"cmd\",\"id\":\"%s\",\"text\":", ctrl_id);
+    char j[640]; int o = snprintf(j, sizeof j, "{\"t\":\"cmd\",\"id\":\"%s\",\"text\":", ctrl_id);   /* a dispatch request is up to 255 bytes */
     o += json_escape(j + o, sizeof j - (size_t)o, text); snprintf(j + o, sizeof j - (size_t)o, "}");
     hub_send_json(id, j);
 }

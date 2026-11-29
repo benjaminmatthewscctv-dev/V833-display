@@ -34,7 +34,7 @@ if [ ! -f "$OBJ/liblvgl.a" ] || [ "$HERE/lv_conf.h" -nt "$OBJ/liblvgl.a" ]; then
   echo "LVGL archive: $(ls -la "$OBJ/liblvgl.a" | awk '{print $5}') bytes"
 fi
 
-APP="main.c ui.c view_deck.c view_mirror.c view_cams.c view_radar.c view_gps.c view_hub.c view_system.c \
+APP="main.c ui.c view_deck.c view_mirror.c view_cams.c view_radar.c view_gps.c view_hub.c view_system.c view_dispatch.c \
  net.c mirror.c hub.c json.c sysmon.c camera.c audio.c update.c voice.c vdec.c sdcard.c nl80211ps.c tjpgd.c"
 echo "compiling app..."
 cd "$HERE"

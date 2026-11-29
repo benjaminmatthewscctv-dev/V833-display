@@ -185,10 +185,36 @@ void view_mirror_shown(int visible)
  * view, so it works while the map or anything else is showing. Leaving the MIRROR view by hand is respected until the
  * phone reconnects. */
 static int phone_full = 0, phone_prev = -1;
+/* The same for any other screen (1.5.0: MIRROR has no rail button, mirroring is started on the cyberdeck): once the deck's
+ * mirror, or anything that is not the phone or the map, has sent a picture, the MIRROR view opens with its toolbar and the
+ * rail (HOME / MAP / ... leave it, END closes the session); when the last such screen has gone the view it interrupted
+ * comes back. A source counts from its first frame: before its hello it has no role yet, and the map's renderer
+ * reconnecting must not be taken for a screen. */
+static int scr_on = 0, scr_prev = -1;
 void view_mirror_slow(void)
 {
-    mirror_src_t s[6]; int n = mirror_sources(s, 6); int phone = -1;
-    for (int k = 0; k < n; k++) if (!strcmp(s[k].role, "phone")) { phone = s[k].id; break; }
+    mirror_src_t s[6]; int n = mirror_sources(s, 6); int phone = -1, scr = -1;
+    for (int k = 0; k < n; k++) {
+        if (!strcmp(s[k].role, "phone")) { if (phone < 0) phone = s[k].id; }
+        else if (scr < 0 && s[k].frames && strcmp(s[k].role, "map")) scr = s[k].id;
+    }
+    if (scr >= 0 && !scr_on && !(ui_current_view() == V_CAMS && ui_is_fullscreen())) {   /* never over the rear camera's takeover: it waits */
+        scr_on = 1; scr_prev = ui_current_view();
+        if (!phone_full && scr_prev != V_MIRROR) {
+            ui_show_view(V_MIRROR);
+            if (mirror_active() != scr) mirror_set_active(scr);
+            seen_gen = 0;
+            ui_toast("MIRROR", "screen mirror (the rail or END to leave)", C_INFO);
+        }
+        blog("mirror: screen takeover from view %d", scr_prev);
+    } else if (scr < 0 && scr_on) {
+        scr_on = 0;
+        if (ui_current_view() == V_MIRROR && phone < 0) {
+            if (ui_is_fullscreen()) { ui_fullscreen(0); layout(0); }
+            if (scr_prev >= 0 && scr_prev != V_MIRROR) ui_show_view(scr_prev);
+        }
+        blog("mirror: screen gone, back to view %d", scr_prev);
+    }
     if (phone >= 0 && !phone_full) {
         phone_full = 1; phone_prev = ui_current_view();
         if (phone_prev != V_MIRROR) ui_show_view(V_MIRROR);

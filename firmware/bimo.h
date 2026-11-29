@@ -13,7 +13,7 @@
 #include "lvgl/lvgl.h"
 #include "camera.h"
 
-#define BIMO_VERSION      "1.4.2"
+#define BIMO_VERSION      "1.5.0"
 #define BIMO_NAME         "BIMO-DISPLAY"
 
 /* logical UI geometry (landscape) */
@@ -78,7 +78,7 @@ int       ui_current_view(void);
 void      ui_build(void);
 void      ui_set_cam_pause_for_view(void);
 
-enum { V_DECK = 0, V_MIRROR, V_CAMS, V_RADAR, V_GPS, V_BIMO, V_CYBERDECK, V_STUDIO, V_SYSTEM, V_COUNT };
+enum { V_DECK = 0, V_MIRROR, V_CAMS, V_RADAR, V_GPS, V_BIMO, V_CYBERDECK, V_STUDIO, V_SYSTEM, V_DISPATCH, V_COUNT };
 
 /* ---------- persisted settings (sysmon.c) ---------- */
 #define NAV_PLACES 6

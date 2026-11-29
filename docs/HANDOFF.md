@@ -112,8 +112,10 @@ node -> display
  {"t":"view","name":"deck|mirror|cams|radar|gps|bimo|cyberdeck|studio|system"}   remote view switch (also test hooks: calibrate, snap_front/rear, dump_front/rear, blit_nn/bl, sens_hi/lo)
  {"t":"tap","x":1550,"y":690,"ms":90}                    synthetic touch in UI coordinates (tests)
  {"t":"tone","name":"notify"}   {"t":"wifi",...}   {"t":"wpa",...}   {"t":"ping"}
+ {"t":"tasks","brain":"home|local|claude","online":1,"n":7,"items":[{"id":"t-1a2b3c","s":"wait|run|ask|done|fail|stop","x":"request","m":"status"}]}   the dispatcher's requests, newest first (8s)
 display -> node
  {"t":"hello","name":"BIMO-DISPLAY","ver":"1.0.0"}     {"t":"ctrl","id":"mirror","v":1}     {"t":"cmd","id":"nav_go","text":"123 Main St"}     {"t":"pong"}
+ {"t":"cmd","id":"dispatch_new","text":"a request"}     {"t":"cmd","id":"dispatch_act","text":"approve|deny|cancel t-1a2b3c"}   (8s)
 ```
 Limits: 8 clients, 24 telemetry tiles and 32 controls per node, 640 JSON tokens / 12 KB per line (a 30-button
 controls batch fits). Up to 6 GPS sources are kept (per node+src); "best" = freshest live fix, highest fix quality
@@ -672,6 +674,108 @@ passes. The real chip: see "On the real display" above.
   microphone path into it is the part that waits for 1.4.2.
 - It needs the PC's speech-to-text reachable from the car (phone hotspot + Tailscale), like BIMO's voice. Without it the
   toast says it could not hear.
+
+## 8s. 1.5.0: DISPATCH on the rail, the mirror opens by itself (2026-11-28; flashed the same day, deck side live: see the end of this section)
+
+Asked for: the cyberdeck's dispatcher (requests in plain words, done by the home PC's model or the deck's own) from the
+driver's seat, in MIRROR's place on the rail; mirroring is started on the cyberdeck now. The car was being driven, so
+nothing was sent to the display or the deck: this is the firmware half, checked under qemu only.
+
+**Rail** (`RAIL[]` in `ui.c`): HOME / MAP / **DISPATCH** / CAMS / RADAR. New view index `V_DISPATCH` (last before
+`V_COUNT`), hub view name `dispatch`, icon `LV_SYMBOL_LIST` (already in the built fonts), file `firmware/view_dispatch.c`.
+
+**How the mirror view is reached now** (`V_MIRROR` / `view_mirror.c` are unchanged apart from this):
+- by itself: `view_mirror_slow()` (1 Hz, every view) already did the phone takeover; it now also opens MIRROR when any
+  other screen source (role not `phone`, not `map`: the deck's `bimo-mirror.py` says `deck`, raw MJPEG is `stream`) has
+  sent its **first frame**, in the normal layout: toolbar (FILL / TOUCH / keys / FULL / END), the CYBERDECK tab row, the
+  rail. When the last such source has gone, the view it interrupted comes back. A source counts from its first frame
+  because before its hello it has no role, and the map renderer reconnecting must not be taken for a screen. It does not
+  open over the rear camera's full-screen takeover: it waits until that has handed the screen back.
+- hub `{"t":"view","name":"mirror"}` (as before), and HOME's MIRROR tile (as before).
+- Leaving: any rail button (no rail button is lit in MIRROR), or END (closes the session, the old view returns). Leaving
+  by hand is respected: the view is not taken again until a source connects anew, and its end then changes nothing.
+- One thing to know: a deck mirror that is already streaming when the display boots opens MIRROR about a second after
+  the UI is up (the phone's mirror always did).
+
+**Hub: `tasks`** (deck node -> display, `hub.c` / `hub.h`, parsed like `road`: one fixed struct under the mutex and a counter):
+```
+{"t":"tasks","brain":"home","online":1,"n":7,"items":[{"id":"t-1a2b3c","s":"run","x":"text the other radio that I am late","m":"lora_send ..."}, ...]}
+```
+Newest first, the first 6 items are kept (`HUB_TASKS_N`; the view shows 5), `id` <= 11 chars, `s` = wait | run | ask | done |
+fail | stop, `x` the request (63 chars kept), `m` the latest status or the result (119 kept), `brain` <= 11 chars, `n` the
+deck's total. Each message replaces the last. `hub_tasks(&t)`, `hub_tasks_gen()` (0 = none ever arrived). Six full items
+are ~70 tokens and ~1.5 KB, far inside the 640 token / 12 KB line limits.
+
+**Display -> deck** (to the `deck` role node, the existing `cmd` shape):
+```
+{"t":"cmd","id":"dispatch_new","text":"call home"}                 a new request (up to 255 bytes; hub_send_cmd's buffer grew from 256 to 640)
+{"t":"cmd","id":"dispatch_act","text":"approve t-1a2b3c"}          also "deny <id>", "cancel <id>"
+```
+**Voice**: SPEAK starts `voice_start_for(ip, "dispatch")` (header ` for=dispatch`, 1.8 s of silence ends it, 15 s at most).
+The deck is expected to transcribe it and answer `{"t":"heard","for":"dispatch","text":".."}`: the text goes into the
+request box and stays there, **nothing is sent until SEND is pressed**. An empty `text` shows `msg` (or "I could not make
+that out") as a toast. `hub_heard_t.text` grew from 96 to 256 bytes for it. The button reads LISTENING / HEARING /
+WRITING; a second press ends the take. The voice state is one for the whole display: `view_dispatch_speaking()` and
+`view_gps_speaking()` make each SPEAK refuse ("the microphone is busy") while the other's take is running or waiting for
+its answer, and each only accepts a `heard` with its own `for`.
+
+**The view** (content area 1424x648):
+- Left 780 px: DISPATCH + who is working: **HOME MODEL** (`online` 1), **ON-DECK MODEL** (`brain` "local", checked first),
+  **NO DISPATCHER** (no deck node on the hub, or no `tasks` message since boot), and a fourth this build adds for the case
+  the first three leave open: **DISPATCHER OFFLINE** (`online` 0 and `brain` not "local"). Right of it the deck's total
+  ("7 TASKS"). Five rows of 88 px (pitch 100): a state pill (WAIT blue, RUN amber, ASK red, DONE green, FAIL red, STOP
+  grey), the request (28 px type), `m` under it (20 px). A touch-down selects a row (amber border); an unselected row that
+  is asking has a red border.
+- Right 628 px: the request box (three lines, 255 chars), SPEAK and SEND (72 px tall) - all of it above the keyboard,
+  which covers the bottom 300 px, so nothing has to lift. Under them the selected request: state + id, the request, `m`
+  wrapped in 28 px type, and APPROVE + DENY (state ask) and CANCEL (wait, run, ask), each 191x72, always in the same place.
+- Nothing selected = the newest request. A request that **starts** asking selects itself (one that was already asking in
+  the message before does not take the selection back). After APPROVE / DENY / CANCEL that request's buttons are away
+  until the next `tasks` message or 4 s, so a doubled touch cannot send it twice.
+- The keyboard's tick only folds the keyboard (in WHERE TO? it starts the route): a request is acted on by somebody
+  else's hands, so it goes out on SEND alone. ENTER makes a new line in the box; SEND turns line breaks into spaces.
+- No timer of its own; it redraws when the `tasks` counter, the deck's presence or the selection changes.
+  `hub_client_by_role(role, NULL)` now just answers whether there is one (no 11 KB copy on every hub message).
+- `target()` of `view_deck.c` moved to `ui.c` as `ui_target()` (the rows use it).
+
+**Size**: `firmware/bimo` 1,030,788 bytes, **17,788 to spare** (1.4.2: 1,026,684). The file grows in steps of 4,096 (the
+linker page-aligns the end of the read-only data): this build is 20 bytes of code under the next step, so the honest
+figure for what comes next is about 13.7 KB (md5 of this build: f5515a3c4b878d8e93402aeb5b9d3000). `view_dispatch.c` is compiled `-Os` (a pragma in the file) for that reason.
+
+**Checked under qemu** (`tools/emu/dispatch_ui.py <binary> <label> <frames dir> <out dir>`, 23 checks, all pass; screenshots
+1600x720 in `tools/emu/out/`): the rail's third button opens DISPATCH; a deck node without a `tasks` message reads NO
+DISPATCHER; four requests with the second asking: it is selected, APPROVE gives `{"t":"cmd","id":"dispatch_act","text":"approve t-1a2b3c"}`,
+a second touch gives nothing; reported running: no APPROVE, CANCEL gives `cancel t-1a2b3c`; a new asking request: DENY
+gives `deny t-c0ffee`; a touched row: CANCEL gives `cancel t-77aa01`; a finished one offers nothing; "call home" typed on
+the keyboard with the box and SEND above it: `{"t":"cmd","id":"dispatch_new","text":"call home"}`; an empty box sends
+nothing; hub `view` "mirror", HOME's tile, a `deck` stream starting (MIRROR opens, DISPATCH comes back when it ends),
+a `map` source (nothing happens), leaving by hand, a camera shown full screen (the mirror waits, then opens). `drive_ui.py`
+(its rail check now expects DISPATCH) and `touch_sim.py` still pass on the same binary.
+
+**Not checked / not done (as built; what the flash settled is under "On the display" below):**
+- Touch feel, the type sizes at arm's length, the red borders in daylight.
+- **SPEAK into the box**: qemu has no microphone, so only the refusal ("microphone would not open") was seen. The path
+  from a real take to the text in the box, and the two SPEAKs keeping out of each other's way, are read from the code only.
+- A request that starts asking while another view is showing makes no sound and no toast here; if the driver should
+  hear about it, the deck can send an `event` (toast + tone) with it.
+- Text the fonts do not have (anything outside ASCII: the built fonts are ASCII + the symbols) shows as missing glyphs;
+  the deck should send plain ASCII in `x` and `m`.
+
+**On the display (2026-11-28, later the same day).** Benjamin said to flash and chose to do it while driving. Trial run
+from deckhub first (`bimo-update.py --host 10.88.0.10 <binary>`): up in 0.6 s, `PONG ver=1.5.0`, log clean, the rail's
+DISPATCH opened under a real finger. Then `--install --reboot`: the usual first-verify mismatch and one rewrite,
+`FLASH ok blocks=252`, 36.5 s; after the reboot `PONG ver=1.5.0 size=1032192` (the slot is written in 4 KB blocks, so
+the size it reports is the file rounded up) and a boot log with no resets.
+- **The deck side exists now**, on the Pi only (the Pi's files are the source of truth; `clients/linux/deck_agent.py`
+  here is an older copy and was not changed): `~/bimo/deck_agent.py` sends `tasks` when they change (at most every
+  1.5 s, and every 10 s regardless), acts on `dispatch_new` / `dispatch_act`, and answers a `for=dispatch` take with
+  `heard`. It talks to the deck's dispatcher, the user unit `deckdispatch` on port 8145. Both were installed from
+  `AI-Cyberdeck/pi/deckdispatch/` (`deckdispatch_install.py`, `deploy_deck.sh`).
+- Seen on the real display against the real deck: HOME MODEL, "2 TASKS", two DONE rows with their requests and
+  results, the newest selected with its answer wrapped on the right.
+- Still not tried on the hardware: SPEAK into the box, typing a request and SEND, APPROVE / DENY / CANCEL (the deck
+  runs requests without asking, so ASK only appears if that is changed there), the mirror opening by itself.
+- Seen in passing: a hub node that disconnects raises the "Node offline" toast over the request box for a few seconds.
 
 ## 9. Open items (first = what Benjamin asked for next)
 1. **Full-screen map on the GPS/NAV tab**: today MAP mode is 960x640 beside the readout. A FULL button that hides the

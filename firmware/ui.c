@@ -13,8 +13,10 @@ net_status_t g_net;
 lv_obj_t    *g_views[V_COUNT];
 
 static lv_obj_t *topbar, *rail, *content;
-/* The rail: five large targets, the views wanted while driving. BIMO, DECK PC, STUDIO and SYSTEM open from the HOME tiles. */
-static const struct { int view; const char *name; } RAIL[] = { { V_DECK, "HOME" }, { V_GPS, "MAP" }, { V_MIRROR, "MIRROR" }, { V_CAMS, "CAMS" }, { V_RADAR, "RADAR" } };
+/* The rail: five large targets, the views wanted while driving. BIMO, DECK PC, STUDIO and SYSTEM open from the HOME tiles.
+ * MIRROR left the rail in 1.5.0 (DISPATCH took its place): mirroring is started on the cyberdeck, and the view opens by
+ * itself when a screen starts arriving (view_mirror_slow), from HOME's MIRROR tile, or on a hub "view" message. */
+static const struct { int view; const char *name; } RAIL[] = { { V_DECK, "HOME" }, { V_GPS, "MAP" }, { V_DISPATCH, "DISPATCH" }, { V_CAMS, "CAMS" }, { V_RADAR, "RADAR" } };
 #define RAIL_N ((int)(sizeof RAIL / sizeof RAIL[0]))
 static lv_obj_t *rail_btn[sizeof RAIL / sizeof RAIL[0]];
 static lv_obj_t *lbl_clock, *lbl_temp;
@@ -38,6 +40,7 @@ static const view_def_t VIEWS[V_COUNT] = {
     { "DECK PC",LV_SYMBOL_KEYBOARD, view_hub_build_deck,   view_hub_tick,    NULL,             NULL },
     { "STUDIO", LV_SYMBOL_AUDIO,    view_hub_build_studio, view_hub_tick,    NULL,             NULL },
     { "SYSTEM", LV_SYMBOL_SETTINGS, view_system_build,     view_system_tick, view_system_slow, NULL },
+    { "DISPATCH", LV_SYMBOL_LIST,   view_dispatch_build,   view_dispatch_tick, NULL,           NULL },
 };
 
 /* ---------------- helpers ---------------- */
@@ -149,6 +152,20 @@ lv_obj_t *ui_button(lv_obj_t *p, const char *txt, int w, int h, lv_color_t accen
     lv_obj_set_style_text_font(l, F_SM, 0);
     lv_obj_set_style_text_letter_space(l, 1, 0);
     lv_obj_center(l);
+    return b;
+}
+/* a drive target: a button that reacts to touch-down. Pressed, it keeps its own colours (lighter panel, accent border)
+ * so the coloured icon and the status lines stay readable under the finger. */
+lv_obj_t *ui_target(lv_obj_t *p, int x, int y, int w, int h, const char *name, lv_color_t accent, lv_event_cb_t cb, void *ud)
+{
+    lv_obj_t *b = ui_button(p, name, w, h, accent);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_style_radius(b, 10, 0);
+    lv_obj_set_style_bg_color(b, C_PANEL, 0);
+    lv_obj_set_style_bg_color(b, C_LINE2, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(b, accent, LV_STATE_PRESSED); lv_obj_set_style_border_width(b, 3, LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(b, C_FG, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_PRESSED, ud);
     return b;
 }
 lv_obj_t *ui_toggle(lv_obj_t *p, const char *txt, int w, int h, lv_color_t accent)
@@ -754,6 +771,7 @@ static void fast_tick(lv_timer_t *t)
     (void)t;
     cal_tick();
     view_gps_speak_poll();
+    view_dispatch_speak_poll();
     uint32_t ft0 = tick_ms();
     if (cur_view >= 0 && VIEWS[cur_view].tick) VIEWS[cur_view].tick();
     if (tick_ms() - ft0 > 40) blog("prof: view %s tick took %u ms", VIEWS[cur_view].name, tick_ms() - ft0);
@@ -785,7 +803,7 @@ static void fast_tick(lv_timer_t *t)
             g_cfg.touch_hi_sens = !strcmp(vn, "sens_max") ? 2 : !strcmp(vn, "sens_hi"); touch_set_sensitivity(g_cfg.touch_hi_sens); cfg_save();
         }
         for (int i = 0; i < V_COUNT; i++) {
-            static const char *keys[V_COUNT] = { "deck", "mirror", "cams", "radar", "gps", "bimo", "cyberdeck", "studio", "system" };
+            static const char *keys[V_COUNT] = { "deck", "mirror", "cams", "radar", "gps", "bimo", "cyberdeck", "studio", "system", "dispatch" };
             if (!strcmp(vn, keys[i])) { ui_show_view(i); break; }
         }
     }

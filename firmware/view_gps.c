@@ -132,9 +132,11 @@ static void speak_label(const char *txt, lv_color_t col)
 {
     for (int i = 0; i < speak_n; i++) if (speak_btn[i]) { ui_text(lv_obj_get_child(speak_btn[i], 0), txt); ui_text_color(lv_obj_get_child(speak_btn[i], 0), col); }
 }
+int view_gps_speaking(void) { return speak_on; }
 void view_gps_speak(void)
 {
     int st = voice_state();
+    if (view_dispatch_speaking()) { ui_toast("SPEAK", "the microphone is busy with DISPATCH", C_WARN); return; }   /* that take is not ours to end */
     if (st >= 1 && st <= 3) { if (speak_on) voice_stop(); else ui_toast("SPEAK", "the microphone is busy with BIMO", C_WARN); return; }
     hub_client_t cl;
     if (hub_client_by_role("deck", &cl) != 0) { ui_toast("SPEAK", "the cyberdeck is not on the hub", C_WARN); return; }

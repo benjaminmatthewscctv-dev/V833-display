@@ -59,11 +59,15 @@ void view_gps_stop(void);              /* stop the route */
 void view_gps_speak(void);             /* start (or end early) a spoken destination: the deck transcribes it and starts the route */
 void view_gps_speak_poll(void);        /* every UI tick: follows the take and shows what the deck heard */
 lv_obj_t *view_gps_speak_button(lv_obj_t *parent, int w, int h);   /* a SPEAK button whose label follows the take */
+int  view_gps_speaking(void);          /* a spoken destination is being taken or is with the deck: the microphone is not free */
 void view_gps_search(void);            /* GPS view shown: open the destination box with the keyboard */
 int  gps_speed_mph(void);              /* view_gps.c: live speed from the chosen source, -1 when no fix */
 void view_hub_build_bimo(lv_obj_t *c); void view_hub_build_deck(lv_obj_t *c); void view_hub_build_studio(lv_obj_t *c);
 void view_hub_tick(void);
 void view_system_build(lv_obj_t *c);   void view_system_tick(void); void view_system_slow(void);
+void view_dispatch_build(lv_obj_t *c); void view_dispatch_tick(void);   /* the dispatcher's requests: view_dispatch.c */
+void view_dispatch_speak_poll(void);   /* every UI tick: follows a spoken request and puts what the deck heard into the box */
+int  view_dispatch_speaking(void);     /* a spoken request is being taken or is with the deck */
 
 /* shell services */
 void ui_frame_poll(void);              /* main loop, every pass: put a new mirror / map / camera frame on screen */
@@ -82,6 +86,8 @@ void ui_snapshot(int rear);            /* camera frame -> /mnt/sd/bimo/snapshots
 void cams_takeover_check(void);        /* view_cams.c: rear AV signal -> fullscreen rear */
 
 /* helpers */
+/* a drive target: a button that acts on touch-down (cb gets LV_EVENT_PRESSED and ends with ui_tap_done()) */
+lv_obj_t *ui_target(lv_obj_t *p, int x, int y, int w, int h, const char *name, lv_color_t accent, lv_event_cb_t cb, void *ud);
 void ui_text(lv_obj_t *label, const char *txt);                 /* lv_label_set_text, skipped when the text is unchanged */
 void ui_textf(lv_obj_t *label, const char *fmt, ...) __attribute__((format(printf, 2, 3)));   /* same, formatted with libc (so %f works) */
 void ui_text_color(lv_obj_t *o, lv_color_t c);                  /* local main-part colours, skipped when already set to c */
